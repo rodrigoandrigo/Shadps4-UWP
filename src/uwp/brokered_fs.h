@@ -31,6 +31,7 @@ public:
 
 private:
     s64 Transfer(void* data, u64 size, bool write);
+    s64 ReadQueued(void* data, u64 size);
     winrt::Windows::Storage::Streams::IRandomAccessStream stream{nullptr};
     void* handle{};
     winrt::handle transfer_event;

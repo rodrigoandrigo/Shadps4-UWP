@@ -47,7 +47,6 @@ set(SHADPS4_SDL3_RUNTIME "" CACHE FILEPATH "SDL3 UWP runtime")
 set(SHADPS4_D3D12_SOURCE_DIR "${CMAKE_SOURCE_DIR}/externals/d3d12-native" CACHE PATH "Native D3D12 source tree")
 set(SHADPS4_UWP_OUTPUT_DIR "${CMAKE_SOURCE_DIR}/shadPS4-UWP/Runtime/${CMAKE_BUILD_TYPE}" CACHE PATH "UWP runtime destination")
 set(SHADPS4_DOZEN_RUNTIME "${CMAKE_SOURCE_DIR}/Build/Dozen-UWP/src/microsoft/vulkan/vulkan_dzn.dll" CACHE FILEPATH "UWP Dozen runtime")
-set(SHADPS4_SPIRV_DXIL_RUNTIME "${CMAKE_SOURCE_DIR}/Build/Dozen-UWP/src/microsoft/spirv_to_dxil/spirv_to_dxil.dll" CACHE FILEPATH "Native SPIR-V to DXIL compiler")
 if(SHADPS4_UWP)
     if(NOT WIN32 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         message(FATAL_ERROR "The UWP core requires Windows x64 and clang-cl")
@@ -1634,7 +1633,6 @@ if(SHADPS4_UWP)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_LINKER_FILE:shadps4>" "${SHADPS4_UWP_OUTPUT_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADPS4_SDL3_RUNTIME}" "${SHADPS4_UWP_OUTPUT_DIR}/SDL3.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADPS4_DOZEN_RUNTIME}" "${SHADPS4_UWP_OUTPUT_DIR}/vulkan_dzn.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADPS4_SPIRV_DXIL_RUNTIME}" "${SHADPS4_UWP_OUTPUT_DIR}/spirv_to_dxil.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADPS4_DXC_RUNTIME_DIR}/dxcompiler.dll" "${SHADPS4_UWP_OUTPUT_DIR}/dxcompiler.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${SHADPS4_DXC_RUNTIME_DIR}/dxil.dll" "${SHADPS4_UWP_OUTPUT_DIR}/dxil.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/src/uwp/shadps4_api.h" "${SHADPS4_UWP_OUTPUT_DIR}"
@@ -1685,8 +1683,7 @@ if(SHADPS4_UWP)
     target_include_directories(shadps4_native_d3d12 PRIVATE
         $<TARGET_PROPERTY:shadps4,INCLUDE_DIRECTORIES>
         "${SHADPS4_D3D12_SOURCE_DIR}/platform/xbox_uwp"
-        "${CMAKE_SOURCE_DIR}/externals/spirv-cross"
-        "${CMAKE_SOURCE_DIR}/externals/mesa-uwp/src/microsoft/compiler")
+        "${CMAKE_SOURCE_DIR}/externals/spirv-cross")
     target_compile_definitions(shadps4_native_d3d12 PRIVATE
         $<TARGET_PROPERTY:shadps4,COMPILE_DEFINITIONS>)
     add_library(shadps4_native_spirv_cross STATIC

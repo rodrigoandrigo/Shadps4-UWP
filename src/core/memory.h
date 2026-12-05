@@ -307,6 +307,7 @@ public:
     };
     void EnableGpuImageTracking(bool enabled);
     void SetGpuImageWatches(std::span<const GpuImageWatch> ranges);
+    bool NeedsGpuSynchronization(VAddr address, u64 size, bool write);
 
 
     /// A contiguous run of the never-protected physical backing view.

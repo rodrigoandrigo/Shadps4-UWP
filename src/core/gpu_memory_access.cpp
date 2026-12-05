@@ -194,6 +194,22 @@ void MemoryManager::EnableGpuImageTracking(bool enabled) {
         gpu_fault_memory.store(this, std::memory_order_release);
     }
 }
+bool MemoryManager::NeedsGpuSynchronization(VAddr address, u64 size, bool write) {
+    if (!size)
+        return false;
+    if (address > UINT64_MAX - size || !gpu_image_tracking.load(std::memory_order_acquire))
+        return true;
+    std::scoped_lock lock{gpu_access_mutex};
+    const auto overlaps = [address, size](const GpuProtectedRange& range) {
+        return address < range.address + range.size && range.address < address + size;
+    };
+    if (std::ranges::any_of(gpu_protected_ranges, overlaps))
+        return true;
+    return std::ranges::any_of(gpu_image_ranges, [&](const auto& watched) {
+        return (write || watched.dirty) && overlaps(watched.range);
+    });
+}
+
 void MemoryManager::SetGpuImageWatches(std::span<const GpuImageWatch> ranges) {
     GuestCopyScope scope{this};
     std::unique_lock lock{gpu_access_mutex};
@@ -230,6 +246,12 @@ void MemoryManager::SetGpuImageWatches(std::span<const GpuImageWatch> ranges) {
         if (!count || total != watch.size)
             throw std::runtime_error("Persistent GPU image requires stable mapped backing");
     }
+    if (std::ranges::equal(next, gpu_image_ranges, [](const auto& left, const auto& right) {
+            return left.range.address == right.range.address &&
+                   left.range.size == right.range.size &&
+                   left.range.permissions == right.range.permissions && left.dirty == right.dirty;
+        }))
+        return;
     auto previous = std::move(gpu_image_ranges);
     gpu_image_ranges = std::move(next);
     ApplyGpuImageProtection(previous, false);

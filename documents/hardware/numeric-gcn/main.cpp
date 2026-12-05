@@ -31,7 +31,8 @@ struct Commands {
     Packet(0x76, {reg - 0x2c00, value}, true);
   }
 };
-bool Run(uint8_t *bytes, const uint32_t *code, uint32_t size, uint32_t mode) {
+bool Run(uint8_t *bytes, const uint32_t *code, uint32_t size, uint32_t mode,
+         uint32_t data_size = 64) {
   auto *shader = bytes + 0x10000;
   std::memcpy(shader, code, size);
   const BinaryInfo info{{'O', 'r', 'b', 'S', 'h', 'd', 'r'}, 1, size << 8, 0,
@@ -56,7 +57,7 @@ bool Run(uint8_t *bytes, const uint32_t *code, uint32_t size, uint32_t mode) {
   commands.Register(0x2e17, ~0u);
   address = uintptr_t(bytes + 0x40000);
   commands.Packet(0x76,
-                  {0x240, uint32_t(address), uint32_t(address >> 32), 64,
+                  {0x240, uint32_t(address), uint32_t(address >> 32), data_size,
                    4 | (5 << 3) | (6 << 6) | (7 << 9)},
                   true);
   commands.Packet(0x15, {1, 1, 1, 0x21}, true);
@@ -79,7 +80,7 @@ bool Run(uint8_t *bytes, const uint32_t *code, uint32_t size, uint32_t mode) {
 }
 } // namespace
 int main() {
-  constexpr size_t size = 1024 * 1024;
+  constexpr size_t size = 64 * 1024 * 1024;
   off_t physical{};
   void *memory{};
   if (sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), size,
@@ -134,6 +135,49 @@ int main() {
       std::printf("DENORM mode=%u output=%u value=%08x expected=%08x %s\n",
                   preserve, output, result, expected, match ? "PASS" : "FAIL");
     }
+  for (uint32_t opcode : {361u, 362u, 364u}) {
+    const uint32_t multiply[]{0x7e000280, 0xe0341000, 0x80000100, 0xbf8c0f70,
+                              0xd0000000u | (opcode << 17) | 5u,
+                              257u | (258u << 9), 0x7e100280, 0xe0701010,
+                              0x80000508, 0xbf810000};
+    for (auto pair : {std::array<uint32_t, 2>{0, 0xffffffffu},
+                      std::array<uint32_t, 2>{0xffffffffu, 0xffffffffu},
+                      std::array<uint32_t, 2>{0x80000000u, 2},
+                      std::array<uint32_t, 2>{0x12345678u, 0x9abcdef0u}}) {
+      std::memcpy(bytes + 0x40000, pair.data(), 8);
+      if (!Run(bytes, multiply, sizeof(multiply), 0))
+        return 2;
+      const uint64_t product = opcode == 364
+          ? uint64_t(int64_t(int32_t(pair[0])) * int64_t(int32_t(pair[1])))
+          : uint64_t(pair[0]) * pair[1];
+      const uint32_t expected = uint32_t(opcode == 361 ? product : product >> 32);
+      uint32_t result{};
+      std::memcpy(&result, bytes + 0x40010, 4);
+      pass &= result == expected;
+      std::printf("MUL_EXT opcode=%u a=%08x b=%08x result=%08x expected=%08x\n",
+                  opcode, pair[0], pair[1], result, expected);
+    }
+  }
+  constexpr uint32_t large_size = 48 * 1024 * 1024;
+  constexpr uint32_t large_offset = 32 * 1024 * 1024 + 4;
+  const uint32_t large_copy[]{0x7e0002ff, large_offset, 0xe0301000,
+                              0x80000100, 0xbf8c0f70,   0x7e100280,
+                              0xe0701010, 0x80000108,   0xbf810000};
+  auto *data = reinterpret_cast<uint32_t *>(bytes + 0x40000);
+  data[large_offset / 4] = 0x7b31c9a5;
+  data[3] = 0x13abcdef;
+  data[4] = 0;
+  data[5] = 0x25abcdef;
+  data[large_size / 4 - 1] = 0x37abcdef;
+  if (!Run(bytes, large_copy, sizeof(large_copy), 0, large_size))
+    return 2;
+  const bool large_match = data[4] == 0x7b31c9a5 &&
+                           data[large_offset / 4] == 0x7b31c9a5 &&
+                           data[3] == 0x13abcdef && data[5] == 0x25abcdef &&
+                           data[large_size / 4 - 1] == 0x37abcdef;
+  pass &= large_match;
+  std::printf("LARGE_RAW_BUFFER bytes=%u offset=%u result=%08x %s\n",
+              large_size, large_offset, data[4], large_match ? "PASS" : "FAIL");
   sceKernelMunmap(memory, size);
   sceKernelReleaseDirectMemory(physical, size);
   return pass ? 0 : 3;

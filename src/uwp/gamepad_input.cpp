@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <future>
 #include <map>
 #include <stdexcept>
@@ -90,18 +92,46 @@ void StartGamepadInput() {
         std::array<bool, 4> capture_pressed{};
         std::array<GamepadTouchpadMapper, 4> touchpads;
         std::vector<SyntheticEvent> synthetic;
-        if (const char* schedule = std::getenv("GAME_SYNTH_PAD"); schedule && *schedule)
-            synthetic = ParseSchedule(schedule);
         const auto started_at = std::chrono::steady_clock::now();
         try {
+            if (const char* schedule = std::getenv("GAME_SYNTH_PAD"); schedule && *schedule)
+                synthetic = ParseSchedule(schedule);
+            const char* isolation = std::getenv("SHADPS4_UWP_ISOLATED_INPUT");
+            const bool isolated = isolation && std::string_view{isolation} == "1";
+            const auto schedule_file = isolated ? _wgetenv(L"GAME_SYNTH_PAD_FILE") : nullptr;
+            const std::filesystem::path schedule_path = schedule_file ? schedule_file : L"";
+            auto schedule_check = started_at;
+            std::string previous_schedule;
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             apartment = true;
-            const auto initial_gamepads = Gamepad::Gamepads();
+            const auto initial_gamepads = isolated ? winrt::single_threaded_vector<Gamepad>().GetView()
+                                                  : Gamepad::Gamepads();
             LOG_INFO(Input, "Windows.Gaming.Input: {} controllers", initial_gamepads.Size());
             initialized.set_value();
             started = true;
             while (!stop.stop_requested()) {
-                const auto pads = Gamepad::Gamepads();
+                const auto now = std::chrono::steady_clock::now();
+                if (!schedule_path.empty() && now >= schedule_check) {
+                    schedule_check = now + std::chrono::milliseconds{100};
+                    std::ifstream file{schedule_path};
+                    std::string updated;
+                    if (file && std::getline(file, updated) && updated != previous_schedule) {
+                        try {
+                            auto events = ParseSchedule(updated);
+                            synthetic = std::move(events);
+                            previous_schedule = std::move(updated);
+                            LOG_INFO(Input, "Isolated input schedule updated: {} events at {} ms: {}",
+                                     synthetic.size(),
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         now - started_at).count(),
+                                     previous_schedule);
+                        } catch (const std::exception& error) {
+                            LOG_WARNING(Input, "Invalid isolated input schedule: {}", error.what());
+                            previous_schedule = std::move(updated);
+                        }
+                    }
+                }
+                const auto pads = isolated ? initial_gamepads : Gamepad::Gamepads();
                 for (size_t slot = 0; slot < slots.size(); ++slot) {
                     if (!slots[slot])
                         continue;
@@ -130,7 +160,7 @@ void StartGamepadInput() {
                     }
                 }
                 for (size_t slot = 0; slot < slots.size(); ++slot) {
-                    if (slot == 0 && !synthetic.empty()) {
+                    if (slot == 0 && (isolated || !synthetic.empty())) {
                         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - started_at);
                         Input::State state{};

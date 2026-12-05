@@ -36,7 +36,7 @@ static uint64_t uwp_swap_urgent_pages, uwp_swap_urgent_sweeps;
 
 #define UWP_SWAP_SLOT_POOL UINT64_C(0x8000000000000000)
 
-#define UWP_SWAP_FILE_MAX_BYTES (UINT64_C(4096) << 20)
+#define UWP_SWAP_FILE_MAX_BYTES (UINT64_C(8192) << 20)
 #define UWP_SWAP_RECORD_ALIGN UINT64_C(4096)
 
 static uint64_t uwp_swap_free_checked_tick, uwp_swap_free_bytes;

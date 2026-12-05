@@ -10,6 +10,7 @@
 #include "common/singleton.h"
 #include "core/file_sys/fs.h"
 #include "core/file_sys/backends/pkg_fs.h"
+#include "core/file_format/psf.h"
 #include "uwp/brokered_fs.h"
 #include "uwp/session.h"
 
@@ -20,6 +21,7 @@ std::mutex storage_mutex;
 std::unordered_map<std::string, std::shared_ptr<BrokeredFsBackend>> folders;
 std::unordered_map<uint64_t, std::unique_ptr<Core::FileSys::IFile>> files;
 std::unordered_map<std::string, std::shared_ptr<Core::FileSys::PkgBackend>> packages;
+std::unordered_map<std::string, std::shared_ptr<Core::FileSys::PkgBackend>> package_updates;
 uint64_t next_token{1};
 
 void Require(bool valid, HRESULT result = E_INVALIDARG) {
@@ -83,6 +85,16 @@ std::pair<std::shared_ptr<BrokeredFsBackend>, std::string> Resolve(const char* p
     return {found->second, relative};
 }
 
+void MountGamePackage(const std::string& name,
+                      const std::shared_ptr<Core::FileSys::PkgBackend>& base) {
+    std::vector<std::shared_ptr<Core::FileSys::IBackend>> stack;
+    if (const auto update = package_updates.find(name); update != package_updates.end()) {
+        stack.push_back(update->second);
+    }
+    stack.push_back(base);
+    Mounts()->MountBackends(std::move(stack), name);
+}
+
 std::pair<std::shared_ptr<Core::FileSys::IBackend>, std::string> ResolveBackend(const char* path) {
     Require(path && path[0] == '/');
     const std::string full{path};
@@ -91,6 +103,10 @@ std::pair<std::shared_ptr<Core::FileSys::IBackend>, std::string> ResolveBackend(
     if (found == packages.end()) return Resolve(path);
     const auto relative = slash == std::string::npos ? std::string{} : full.substr(slash + 1);
     Core::Uwp::ValidateStorageRelativePath(relative);
+    if (const auto update = package_updates.find(full.substr(0, slash));
+        update != package_updates.end() && update->second->Exists(relative)) {
+        return {update->second, relative};
+    }
     return {found->second, relative};
 }
 
@@ -132,10 +148,18 @@ std::string PrepareBootStorage(std::string executable) {
         Require(found->second->CanBoot(), HRESULT_FROM_WIN32(ERROR_BAD_FORMAT));
         Require(slash_mount != std::string::npos && executable.substr(slash_mount + 1) == "eboot.bin");
         const auto game = found->second;
+        const auto update = package_updates.find(executable.substr(0, slash_mount));
+        const auto patch = update == package_updates.end() ? nullptr : update->second;
         folders.erase("/app0");
         folders.erase("/hostapp");
-        Mounts()->MountBackend(game, "/app0");
-        Mounts()->MountBackend(game, "/hostapp");
+        package_updates.erase("/app0");
+        package_updates.erase("/hostapp");
+        if (patch) {
+            package_updates.emplace("/app0", patch);
+            package_updates.emplace("/hostapp", patch);
+        }
+        MountGamePackage("/app0", game);
+        MountGamePackage("/hostapp", game);
         packages.insert_or_assign("/app0", game);
         packages.insert_or_assign("/hostapp", game);
         LOG_INFO(Loader, "Boot executable mounted from PKG: /app0/eboot.bin");
@@ -151,6 +175,8 @@ std::string PrepareBootStorage(std::string executable) {
     auto game = backend->GameDirectory(parent);
     packages.erase("/app0");
     packages.erase("/hostapp");
+    package_updates.erase("/app0");
+    package_updates.erase("/hostapp");
     Mounts()->MountBackend(game, "/app0");
     Mounts()->MountBackend(game, "/hostapp");
     LOG_INFO(Loader, "Boot executable mounted through brokered storage: /app0/{}", filename);
@@ -170,6 +196,7 @@ void ClearStorage() {
     folders.clear();
     for (const auto& [mount, backend] : packages) Mounts()->Unmount(mount);
     packages.clear();
+    package_updates.clear();
 }
 } // namespace Core::Uwp
 
@@ -226,6 +253,30 @@ int32_t shadps4_mount_pkg_file(const char* mount, void* file, int32_t* bootable)
         MountPackage(mount, Core::Uwp::OpenStorageFile(file, SHADPS4_FILE_READ), bootable);
     });
 }
+int32_t shadps4_mount_pkg_update_file(const char* mount, void* file) {
+    return StorageCall([&] {
+        RequireIdle();
+        const auto name = MountName(mount);
+        const auto base = packages.find(name);
+        Require(base != packages.end() && base->second->CanBoot() &&
+                !package_updates.contains(name));
+        auto update = std::make_shared<Core::FileSys::PkgBackend>(
+            Core::Uwp::OpenStorageFile(file, SHADPS4_FILE_READ));
+        PSF base_info, update_info;
+        const auto base_sfo = base->second->ReadFile("sce_sys/param.sfo");
+        const auto update_sfo = update->ReadFile("sce_sys/param.sfo");
+        Require(base_sfo && update_sfo && base_info.Open(*base_sfo) &&
+                    update_info.Open(*update_sfo),
+                HRESULT_FROM_WIN32(ERROR_BAD_FORMAT));
+        const auto title = base_info.GetString("TITLE_ID");
+        Require(title && !title->empty() && title == update_info.GetString("TITLE_ID") &&
+                    base_info.GetString("CATEGORY") == "gd" &&
+                    update_info.GetString("CATEGORY") == "gp",
+                HRESULT_FROM_WIN32(ERROR_BAD_FORMAT));
+        package_updates.emplace(name, std::move(update));
+        MountGamePackage(name, base->second);
+    });
+}
 int32_t shadps4_unmount_storage_folder(const char* mount) {
     return StorageCall([&] {
         RequireIdle();
@@ -234,6 +285,7 @@ int32_t shadps4_unmount_storage_folder(const char* mount) {
         Mounts()->Unmount(name);
         folders.erase(name);
         packages.erase(name);
+        package_updates.erase(name);
     });
 }
 int32_t shadps4_open_storage_file(void* file, uint32_t mode, uint64_t* token) {

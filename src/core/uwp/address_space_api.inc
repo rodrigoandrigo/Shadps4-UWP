@@ -52,6 +52,13 @@ std::shared_ptr<void> AddressSpace::AcquireHostAccess(const void* address, u64 s
     if (!uwp_memory_acquire(reinterpret_cast<uintptr_t>(address), size, populate, &lease)) {
         const auto error = GetLastError();
         uwp_memory_release(lease);
+        UwpMemoryQuery query{};
+        if (uwp_memory_query(reinterpret_cast<uintptr_t>(address), &query)) {
+            LOG_ERROR(Core, "Host access failure: physical={:#x} protection={} aliases={} "
+                            "leases={} resident={} shared={} pageable={}",
+                      query.physical_offset, query.protection, query.aliases, query.leases,
+                      query.resident, query.shared, query.pageable);
+        }
         SetLastError(error);
         Impl::Check(false, "acquire memory lease");
     }

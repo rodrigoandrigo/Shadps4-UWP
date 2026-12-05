@@ -295,10 +295,8 @@ static int uwp_detach(UwpPage* page, int preserve) {
         return 0;
     UwpPhysical* physical = &uwp_physical[page->physical / PAGE];
     if (page->kind == 1) {
-        MEMORY_BASIC_INFORMATION info;
         DWORD old;
-        if (preserve && VirtualQuery((void*)page->address, &info, sizeof(info)) &&
-            info.State == MEM_COMMIT) {
+        if (preserve && page->committed) {
             unsigned char* saved = malloc(PAGE);
             if (!saved)
                 uwp_fail("direct-page snapshot", page->address);
@@ -555,13 +553,8 @@ static int host_protect(uintptr_t address, uint64_t size, int prot) {
             continue;
         }
         uintptr_t end = (page->address + PAGE < last) ? (page->address + PAGE) : last;
-        MEMORY_BASIC_INFORMATION info;
         DWORD old;
-        if (!VirtualQuery((void*)at, &info, sizeof(info))) {
-            result = -1;
-            break;
-        }
-        if (info.State == MEM_COMMIT &&
+        if ((page->kind == 2 || page->committed) &&
             !VirtualProtectFromApp((void*)at, end - at, win_prot(prot), &old)) {
             result = -1;
             break;

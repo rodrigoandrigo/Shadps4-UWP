@@ -106,28 +106,124 @@ int main() {
         63ull << 13, 0};
   };
   std::array<uint32_t, 16> users{};
-  auto rgba = descriptor(10, 0), integer = descriptor(4, 4);
+  auto rgba = descriptor(10, 0);
   std::memcpy(users.data(), rgba.data(), 32);
-  std::memcpy(users.data() + 8, integer.data(), 32);
   const uint32_t code[]{
       vop1(1, 0, 131), vop1(1, 1, 130), vop1(1, 4, 242), vop1(1, 5, 128),
       vop1(1, 6, 128), vop1(1, 7, 242), 0xf0201f00,      0x00000400,
       0xbf8c0f70,      0xf0001100,      0x00020800,      0xbf8c0f70,
       vop1(1, 0, 132), 0xf0201100,      0x00020800,      0xbf810000};
-  std::memset(bytes + 0x40000, 0x5a, 4096);
-  if (!Run(bytes, code, sizeof(code), users))
-    return 2;
-  uint32_t mismatch{};
-  for (uint32_t word = 0; word < 1024; ++word) {
-    uint32_t value{};
-    std::memcpy(&value, bytes + 0x40000 + word * 4, 4);
-    const uint32_t expected =
-        word == 2 * 64 + 3 || word == 2 * 64 + 4 ? 0xff0000ff : 0x5a5a5a5a;
-    mismatch += value != expected;
+  for (uint32_t view = 0; view < 3; ++view) {
+    auto integer = descriptor(view == 0 ? 4 : 10, view == 2 ? 5 : 4);
+    std::memcpy(users.data() + 8, integer.data(), 32);
+    std::memset(bytes + 0x40000, 0x5a, 4096);
+    if (!Run(bytes, code, sizeof(code), users))
+      return 2;
+    uint32_t mismatch{};
+    for (uint32_t word = 0; word < 1024; ++word) {
+      uint32_t value{};
+      std::memcpy(&value, bytes + 0x40000 + word * 4, 4);
+      const uint32_t expected = word == 2 * 64 + 3 ? 0xff0000ff
+                                : word == 2 * 64 + 4
+                                    ? (view == 0 ? 0xff0000ff : 0x5a5a5aff)
+                                    : 0x5a5a5a5a;
+      mismatch += value != expected;
+    }
+    pass &= mismatch == 0;
+    std::printf("SAME_BASE_VIEW view=%u mismatches=%u %s\n", view, mismatch,
+                mismatch == 0 ? "PASS" : "FAIL");
   }
-  pass &= mismatch == 0;
-  std::printf("SAME_BASE_RGBA8_R32_UINT mismatches=%u %s\n", mismatch,
-              pass ? "PASS" : "FAIL");
+  struct FormatProbe {
+    uint32_t format, number, bytes;
+    std::array<uint32_t, 4> texel;
+    std::array<float, 4> expected;
+    bool compressed{};
+    bool tiled{};
+    bool integer{};
+  };
+  const std::array probes{
+      FormatProbe{1, 9, 1, {128}, {0.2158605f, 0, 0, 1}},
+      FormatProbe{3, 9, 2, {0x4080}, {0.2158605f, 0.0512695f, 0, 1}},
+      FormatProbe{13,
+                  7,
+                  12,
+                  {0x3e800000, 0xbf000000, 0x40000000},
+                  {0.25f, -0.5f, 2, 1}},
+      FormatProbe{13,
+                  7,
+                  12,
+                  {0x3e800000, 0xbf000000, 0x40000000},
+                  {0.25f, -0.5f, 2, 1},
+                  false,
+                  true},
+      FormatProbe{1, 9, 1, {128}, {0.2158605f, 0, 0, 1}, false, true},
+      FormatProbe{
+          3, 9, 2, {0x4080}, {0.2158605f, 0.0512695f, 0, 1}, false, true},
+      FormatProbe{8,
+                  5,
+                  4,
+                  {(3u << 30) | (511u << 20) | (512u << 10) | 1023},
+                  {-1, -512, 511, -1},
+                  false,
+                  true,
+                  true},
+      FormatProbe{18,
+                  0,
+                  2,
+                  {(31u << 11) | (16u << 6) | (3u << 1) | 1},
+                  {1, 16.f / 31, 3.f / 31, 1}},
+      FormatProbe{35,
+                  9,
+                  8,
+                  {0xffff0000, 0xaaaaaaaa},
+                  {.2158605f, .2158605f, .2158605f, 1},
+                  true},
+      FormatProbe{38, 0, 8, {0x2492ff00, 0x49249249}, {.2f, 0, 0, 1}, true},
+      FormatProbe{38, 1, 8, {0x24927f80, 0x49249249}, {-.6f, 0, 0, 1}, true},
+      FormatProbe{39,
+                  1,
+                  16,
+                  {0x24927f80, 0x49249249, 0x24927f00, 0x49249249},
+                  {-.6f, .2f, 0, 1},
+                  true}};
+  const uint32_t load_code[]{vop1(1, 0, 131), vop1(1, 1, 130), 0xf0001f00,
+                             0x00000400,      0xbf8c0f70,      0xf0201f00,
+                             0x00020400,      0xbf810000};
+  for (const auto &probe : probes) {
+    auto input = descriptor(probe.format, probe.number);
+    if (probe.tiled)
+      input[1] = (input[1] & ~(31ull << 52)) | (13ull << 52);
+    auto output = descriptor(14, 4);
+    output[0] =
+        (output[0] & ~((1ull << 38) - 1)) | (uintptr_t(bytes + 0x50000) >> 8);
+    std::memcpy(users.data(), input.data(), 32);
+    std::memcpy(users.data() + 8, output.data(), 32);
+    std::memset(bytes + 0x40000, 0x5a, 0x20000);
+    const size_t texel =
+        probe.compressed ? 0 : (probe.tiled ? 13 : 2 * 64 + 3) * probe.bytes;
+    std::memcpy(bytes + 0x40000 + texel, probe.texel.data(), probe.bytes);
+    if (!Run(bytes, load_code, sizeof(load_code), users))
+      return 2;
+    std::array<float, 4> values{};
+    std::memcpy(values.data(), bytes + 0x50000 + (2 * 64 + 3) * 16, 16);
+    if (probe.integer) {
+      std::array<int32_t, 4> integers{};
+      std::memcpy(integers.data(), values.data(), 16);
+      for (size_t component = 0; component < values.size(); ++component)
+        values[component] = static_cast<float>(integers[component]);
+    }
+    uint32_t mismatches{};
+    for (size_t component = 0; component < values.size(); ++component)
+      mismatches += !std::isfinite(values[component]) ||
+                    std::abs(values[component] - probe.expected[component]) >
+                        (probe.compressed ? 0.006f : 0.0004f);
+    pass &= mismatches == 0;
+    std::printf("FORMAT_LOAD format=%u number=%u tiled=%u values=%g,%g,%g,%g "
+                "mismatches=%u %s\n",
+                probe.format, probe.number, probe.tiled, values[0], values[1],
+                values[2], values[3], mismatches,
+                mismatches == 0 ? "PASS" : "FAIL");
+  }
   sceKernelMunmap(memory, size);
   sceKernelReleaseDirectMemory(physical, size);
   return pass ? 0 : 3;

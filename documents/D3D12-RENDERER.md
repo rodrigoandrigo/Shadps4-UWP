@@ -1,5 +1,361 @@
 # Renderer D3D12: estado de implementação
 
+## Integração do checkpoint 47 — 03/12/2026
+
+Conciliado o pacote cumulativo com checkpoint 24 e F147/08/12, preservando SNORM, RGB565, BC, MRT, clears limitados à área comum e resolve sRGB.
+
+- CMASK/FMASK: 0xC seleciona fragmento zero implícito; 0xD/E/F identifica mapas explícitos de 2×/4×/8×. Blocos mistos são admitidos. Resolve inteiramente implícito não lê FMASK. Eliminação de fast clear mantém 0xC quando não escreve mapas; descompressão materializa mapas zero antes de marcar a CMASK como explícita. Dependências, leases, faixas e sobreposições incluem os metadados.
+- Residência: migrações MSAA compatíveis de cor/depth/stencil, aliases D16 MSAA com cores UNORM de dois/quatro canais e prefixos de mips/slices entre arrays e volumes. Backing repetido é rejeitado; cópias entre dimensões consultam OPTIONS13 e conservam staging limitado como fallback.
+- Feedback: famílias tipadas compatíveis e snapshots de janelas contidas, agrupando intervalos sobrepostos. Depth MSAA exige samples/padrões compatíveis; continuam a separação das slices escritas e o orçamento de 32 MiB.
+- Transferências: GPU packing para R8/RG8 sRGB, R5G5B5A1 e A2B10G10R10 SINT. O SINT foi adaptado ao carrier RGBA32 local, com quatro palavras no shader. RGB96 e os carriers/máscaras SNORM existentes, incluindo MSAA, foram preservados.
+- Rasterização: GS auxiliares roteiam viewport/layer exportados por VS/DS nas configurações admitidas. Triângulos elegíveis podem usar replay com Z invertido para viewport reverso. Depth bounds considera o domínio UNORM e exige suporte nativo ao teste sobre depth armazenado.
+
+Mantido exclusivamente SPIR-V → SPIRV-Cross/HLSL → DXC/DXIL. Não foi adicionado GDK nem alterada a configuração de memória/swap.
+
+### Validação local do checkpoint 47
+
+Resultado: [summary.json](../Build/D3D12Parity/5b705320e7ff4fbfb5deb1c640b95873/summary.json), 142 cenários aprovados, exit code 0 e `D3D12_VALIDATION_PASS errors=0`. Imports/link do núcleo nativo conferidos sem dependência do compilador Mesa.
+
+Núcleo UWP Release e diagnóstico temporário por scripts em `Build/Integration-checkpoint47-7534212c-237c-4335-bc1f-a0286a75aa71`, com objetos reais de produção e sem entrada de teclado/mouse:
+
+- 121 cenários anteriores, incluindo nove RGB96 GPU e quatro resolves residentes; os oito casos de formatos convertidos também executaram com o tiler GPU habilitado.
+- 15 casos CMASK/FMASK com 2×/4×/8×, camada guest 1, mapas implícitos/mistos/explícitos, fast clear, descompressão e destino maior com padding preservado. Conferidas leitura/ausência de leitura do FMASK e preservação da CMASK pelo resolve.
+- Seis casos de roteamento: cinco compilações point/line/triangle com e sem adjacency e um draw/readback no viewport 1 e layer 1 usando o GS gerado.
+
+Fontes OpenOrbis de `hardware/image-views` e `hardware/polygon-faces` ampliadas para formatos tiled/SINT e viewport reverso. Apenas sintaxe foi conferida no PC com declarações locais; não houve link OpenOrbis nem execução em PS4.
+
+Nenhum teste de framework foi adicionado e nenhum pacote foi instalado. Os diagnósticos são nativos no PC, sem benchmark ou gameplay. Migrações e feedback têm combinações ainda não exercitadas; Xbox/PS4 continuam pendentes. FMASK permanece limitado aos layouts legados, sem EQAA, DCC, CMASK TC-compatible ou geração de mapas a partir de draws nativos; fast clear deve ser materializado antes do resolve. A paridade geral com Vulkan continua parcial.
+
+## Inicialização isolada e diagnóstico — 03/12/2026
+
+O UWP passa a selecionar D3D12 nativo por padrão, com migração única da
+preferência antiga e preservação das escolhas posteriores do usuário. O host
+offscreen e `scripts/Medir-GameplayD3D12.ps1` permitem executar um PKG em um
+perfil separado, sem janela, instalação ou leitura de controles físicos.
+Capturas SDR incluem PNG e trace JSON dos comandos de apresentação.
+
+Foram corrigidos a geração HLSL de multiplicações estendidas de 32 bits,
+a ordem dos locks de runtime/mapeamento e a rejeição de profundidade de
+viewport sem consumidores de profundidade. Recursos monitorados permanecem
+residentes após flush/finish, mantendo a espera GPU e sincronizando acessos
+CPU por suas regiões e aliases. Regiões não monitoradas evitam sincronização
+integral; listas idênticas de regiões evitam reaplicar proteções.
+
+O núcleo Release e o diagnóstico D3D12 foram executados no PC com
+`D3D12_VALIDATION_PASS errors=0`. Os probes OpenOrbis `numeric-gcn` e
+`polygon-faces` tiveram apenas checagem sintática local com headers de apoio;
+não foram vinculados com o SDK nem executados no PS4.
+
+Uma execução de 150 segundos do PKG CUSA00900, sem save prévio, encerrou com
+código zero, mas produziu imagem cinza e nenhuma amostra entre 29 e 30 FPS.
+Não houve gameplay confirmada. Isso impede considerar concluída a meta de
+fluidez ou de compatibilidade do jogo. Captura e profiling alteram os tempos;
+esses resultados não constituem benchmark nem validação no Xbox.
+
+Após evitar proteções repetidas, a execução isolada de 180 segundos terminou
+sem timeout, com 332 flips e pico de 3,974 FPS em uma amostra. Nenhuma das 178
+amostras ficou entre 29 e 30 FPS; a fase jogável continua não verificada.
+As capturas passaram de cinza a preto durante o carregamento de recursos;
+isso não permite concluir que o boot terminou nem localizar sozinho uma falha gráfica.
+Relatório local: `Build/GameplayD3D12/0f94b5f795b14f5b9c75dc66feda0393/summary.json`.
+
+Na execução posterior de 600 segundos, o boot avançou pelos logos até o menu
+principal e a tela de brilho de um novo jogo. As capturas confirmaram texto,
+texturas e composição dessas telas; a imagem cinza/preta inicial não era um
+bloqueio permanente. Foram 1168 flips, encerramento normal e nenhuma amostra
+entre 29 e 30 FPS. Isso ainda não comprova gameplay ou desempenho no Xbox.
+Relatório: `Build/GameplayD3D12/dcb189c8ffcf4239b19c94f2c58abe05/summary.json`.
+
+O gerenciador UWP passou a usar seu estado de commit/mapeamento para aplicar
+proteções e preservar páginas privadas, evitando consultas `VirtualQuery`
+redundantes. Uma verificação nativa local confirmou proteção antes/depois do
+commit, preservação no remapeamento e visibilidade entre aliases com transições
+de leitura/escrita/NOACCESS. O probe OpenOrbis `ram-alias-windows` inclui as
+transições antes do primeiro toque e remapeamento anterior ao segundo alias;
+execução no PS4 permanece pendente.
+
+Com a revisão seguinte, comandos pelo arquivo `input.txt` avançaram das telas
+de brilho e controles para a introdução em vídeo. A sessão terminou por uma
+exceção guest na thread `GXRenderThread`, RIP `0x2a26a23`, leitura de `0xd2`
+com R9 zero. A instrução original dereferencia `[r9+0xd2]`; a origem do ponteiro
+nulo ainda não foi determinada. O AvPlayer havia iniciado os decoders, mas isso
+não permite atribuir a falha a ele ou ao renderer. O teste falhou com exit 6,
+sem timeout, e encerrou o núcleo normalmente. Relatório:
+`Build/GameplayD3D12/033da678065a43c4bc5feaa99c66c2d0/summary.json`.
+Não houve gameplay confirmada nem amostras entre 29 e 30 FPS.
+
+O diagnóstico também passou a aceitar resposta opcional a pedidos de texto
+pela API do host e a capturar contexto/pilha de falhas guest próximas de NULL.
+O build do helper e uma execução curta de boot/encerramento passaram. A captura
+inclui páginas legíveis próximas dos ponteiros nos registradores, com endereço
+e tamanho de cada bloco; as outras threads continuam ativas durante a leitura.
+
+Uma reprodução posterior ficou sem novos flips ao iniciar o vídeo. As pilhas
+mostraram o fallback CPU da apresentação segurando `GuestCopyScope` antes de
+`CopySparseMemory`, enquanto a criação de uma thread mantinha o runtime e
+aguardava o lock exclusivo do mapa. O scope externo foi removido: a cópia já
+adquire o acesso ao runtime antes de proteger o mapa. A sessão de diagnóstico
+foi encerrada à força após registrar a inversão; não é uma execução aprovada.
+Artefatos: `Build/intro-stalled-stacks.log` e
+`Build/GameplayD3D12/568330082cf94461930fcdba3b0e6b45/summary.json`.
+
+Também foi corrigida a tradução Windows de `CMP`/`XOR` com acesso TLS: os
+trampolins restauravam as flags anteriores após calcular as flags da operação.
+A verificação nativa dos trampolins passou de 0/64 para 64/64, comparando valor,
+flags definidas e registradores preservados. O probe
+`documents/hardware/tls-flags/main.c` foi compilado como objeto pelo clang-cl
+local, mas ainda exige compilação OpenOrbis e execução no PS4. A correção não
+foi atribuída ao acesso nulo da introdução sem nova evidência.
+
+Núcleo Release recompilado com ambas as correções e diagnóstico D3D12 aprovado:
+`Build/D3D12Parity/4dfe0a10a3604d058e796c3fd3947b44/summary.json`, zero erros.
+
+A nova sessão com ambas as correções iniciou os decoders de vídeo e áudio e
+voltou a apresentar frames, atravessando o ponto da espera anterior. Terminou
+com 1130 flips por uma nova ocorrência do mesmo acesso nulo em `0x2a26a23`,
+sem timeout e com shutdown zero. O contexto foi capturado em
+`Build/GameplayD3D12/8dd80422021c45148410cc56b2d77fa5/guest-fault-1104.bin`.
+A pilha guest foi recuperada e a origem do ponteiro nulo continua em análise;
+as correções de flags e locks não foram apresentadas como solução dessa falha.
+Relatório: `Build/GameplayD3D12/8dd80422021c45148410cc56b2d77fa5/summary.json`.
+
+O diagnóstico seguinte confirmou uma primeira imagem NV12 com buffer não nulo,
+3133440 bytes, pitch 1920, altura alinhada 1088 e crop inferior de 8 linhas.
+A mesma falha guest reapareceu; o dump mostra que o ponteiro de estado gráfico
+de origem e seu campo em `+0xa88` estão nulos, enquanto ambos estavam preenchidos
+na interface. Isso não determina a origem da limpeza nem justifica alterar
+os metadados de vídeo. Contexto, pilha e páginas próximas foram preservados em
+`Build/GameplayD3D12/b282bf61266944c081cbc5feb2e3221a/guest-fault-20832.bin`
+e `guest-memory-20832.bin`. Não houve gameplay confirmada.
+
+Pontos de observação por CDB em linha de comando localizaram uma limpeza por
+`memset` no próprio guest e a reposição de um shader válido durante a interface.
+A limpeza também ocorre sem falha nessa fase; isoladamente, ela não explica
+por que o shader fica nulo na introdução. A sessão instrumentada terminou com
+`Invalid D3D12 guest buffer view`, um resultado diferente da reprodução sem
+depurador, e não foi usada como evidência de correção ou desempenho.
+Artefatos: `Build/GameplayD3D12/f1bec1be024949f299df59e04a259d17`.
+
+As mensagens de rejeição de views agora informam endereço e tamanho. A captura
+de falha inclui ponteiros salvos na pilha, limitada a 512 páginas. Uma verificação
+nativa do helper preservou três páginas, incluindo uma alcançada pela pilha,
+sem duplicatas (`Build/FaultCaptureCheck/stdout.log`). O núcleo Release foi
+recompilado com sucesso (`Build/video-state-diagnostics-build.log`).
+
+Uma reprodução sem depurador confirmou a rejeição de uma view de 53.011.728
+bytes em `0x2d263c1f0`, acima da trava fixa de 16 MiB
+(`Build/GameplayD3D12/b63dc85448c34bd5baece7441ff7b8c4/summary.json`).
+O limite de cada view, buffer e grupo de aliases passa a usar o orçamento do
+allocator do cache, atualmente 256 MiB. O orçamento agregado, a liberação de
+recursos antigos, as verificações de overflow e o staging limitado continuam
+ativos; não há exceção por título ou endereço.
+
+O diagnóstico nativo com objetos reais de produção aprovou upload, escrita GPU
+além de 32 MiB e readback completo de 53.011.728 bytes, com backing contínuo e
+dividido, alias compartilhado, rejeição acima do orçamento e de overflow.
+Resultado: `Build/verify-large-buffer-result.log`, dois caminhos aprovados e
+`D3D12_VALIDATION_PASS errors=0`. Build:
+`Build/large-buffer-build.log`. O probe OpenOrbis `numeric-gcn` inclui um
+descriptor raw de 48 MiB com leitura além de 32 MiB; apenas sua sintaxe foi
+conferida localmente, sem SDK OpenOrbis ou execução no PS4. Essa validação não
+comprova a correção do acesso nulo nem gameplay a 29–30 FPS.
+
+Com o limite corrigido, a sessão isolada
+`Build/GameplayD3D12/193501e36c864401a2290e0633bf8d66/summary.json`
+avançou novamente à abertura, apresentou legendas sobre fundo preto e terminou
+com 1567 flips. Não reapareceu a rejeição da view de 53 MB, mas houve nova
+ocorrência do acesso nulo em `0x2a26a23`: exit 6, sem timeout e shutdown zero.
+O novo dump contém 96 páginas legíveis, incluindo objetos alcançados por
+ponteiros salvos na pilha (`guest-memory-20036.bin`). A origem do estado de
+shader nulo segue pendente. Nenhuma amostra ficou entre 29 e 30 FPS; não houve
+gameplay confirmada, instalação de pacote ou uso de controles físicos.
+
+Na investigação seguinte, a sessão instrumentada `7a7960fea3dc4e4c9f87c4c8663dc16e`
+terminou com single-step durante a desconexão do CDB; ela não valida o jogo.
+A repetição `d68216f5f3dc420bac83f51384866d08` manteve o depurador conectado até
+o encerramento e reproduziu o acesso nulo original, com exit 6 e shutdown zero.
+Foram registrados 190 retornos da seleção de programa e 189 retornos do draw.
+As primeiras seleções observadas tinham programa e shader válidos; o draw
+seguinte falhou com R9 zero. Não houve evento de escrita nas duas posições
+observadas durante essa janela. Uma escrita controlada em um executável nativo
+foi detectada pelo mesmo mecanismo (`Build/check-cdb-watch.log`); isso não
+identifica a origem do NULL nem elimina outros aliases ou lacunas de observação.
+
+O helper passa a registrar `DebuggerObserved` nas sessões futuras e o log de
+entrada isolada informa o relógio do worker e a programação aceita. Esse relógio
+pode diferir de `GAME_SAMPLE seconds`. A compilação do helper e a análise
+sintática PowerShell passaram. São melhorias de diagnóstico, sem correção
+comprovada do acesso nulo ou de desempenho da gameplay.
+
+A sessão instrumentada `2bfe64c779364d2ab03f0b437d50b3f3` identificou uma
+escrita concorrente no contexto gráfico compartilhado: `Game:Main` executou
+`mov [r12+0xb730],r14` em `0x2c7560d`, com R14 zero, enquanto
+`GXRenderThread` preparava um draw sobre o mesmo contexto `0x227488590`.
+O watchpoint de escrita disparou; a seleção de programa retornou AL=1 com
+o ponteiro do programa já nulo. A rotina escritora consulta AvPlayer e
+restaura estado gráfico após converter um frame de vídeo. Isso localiza a
+escrita, mas ainda não identifica qual comportamento de sincronização do
+emulador permitiu a sobreposição. Não foi aplicada alteração de prioridade,
+afinidade ou bloqueio para mascarar essa ocorrência.
+
+Evidências: `watch-stages.log` e `summary.json` dentro da pasta dessa sessão.
+O depurador permaneceu conectado até o encerramento, `DebuggerObserved=true`,
+exit 6, sem timeout, shutdown zero e 1414 flips. O acesso nulo original
+persistiu em `0x2a26a23`; gameplay e 29–30 FPS continuam sem confirmação.
+O comando de captura adicional de metadados de memória teve o caminho
+interpretado incorretamente pelo CDB e não produziu um snapshot na falha.
+
+Em 05/12, a sessão `12983a648eb84acead5122961e6f9a46` capturou a pilha de
+`Game:Main` na restauração do estado de vídeo. A chamada vem de `0x233d210`,
+que obtém o contexto do dispositivo gráfico, e passa por `0x233f810` e
+`0x14391b0`. A sessão reproduziu o acesso nulo original, exit 6 e 1592 flips.
+Houve pausas auxiliares do depurador; os tempos dessa sessão não são benchmark.
+A causa da sobreposição entre as threads ainda não foi corrigida.
+
+### Atualização oficial montada sobre o PKG base
+
+O boot por PKG aceita agora uma atualização explícita com
+`shadps4_mount_pkg_update_file`, usada por `Medir-GameplayD3D12.ps1 -UpdatePackage`.
+O título deve coincidir e as categorias SFO devem ser `gd` no base e `gp` na
+atualização. A pilha de backends existente dá prioridade à atualização, reúne
+diretórios e conserva o fallback para os arquivos do base, incluindo módulos.
+Os dois pacotes permanecem somente leitura; não são extraídos nem instalados.
+
+Build do core: `Build/pkg-update-overlay-final-build.log`, aprovado. A checagem
+nativa com os pacotes locais aprovou precedência de `param.sfo`, leitura de
+64 KiB do módulo exclusivo do base `sce_module/libc.prx`, enumeração combinada
+sem duplicações, rejeição de categoria incorreta e de atualização duplicada,
+e limpeza da sobreposição ao desmontar/remontar. Resultado:
+`Build/PkgOverlayCheck/stdout.log`, `PKG_OVERLAY_PASS`.
+
+A sessão `3373da6ffa98434eb75ebca0f53264dc` usa um perfil separado em
+`Build/GameplayUpdate109/user`. O log confirmou `App Version: 01.09` e o helper
+registrou `UPDATE_PACKAGE_MOUNTED=1`. Isso confirma o boot da atualização;
+por si só não confirma correção do acesso nulo, gameplay ou desempenho.
+
+Essa sessão terminou com exit 6, shutdown zero e 3023 flips, sem depurador.
+O vídeo da abertura apareceu na captura `native-6741765.png`, mas houve nova
+falha em `0x2ac01c3`, leitura de `0xd2` com R9 zero, na `GXRenderThread`.
+O dump contém 86 páginas legíveis. A atualização não resolveu o travamento;
+o comando de pular a cena foi programado depois do encerramento e não chegou
+a ser consumido. Gameplay e 29–30 FPS continuam não verificados.
+Na análise local do executável 1.09, a rotina começa em `0x2abc320`, carrega
+R9 de `[entrada+0xa88]` e falha em `cmp byte [r9+0xd2],0`, como na versão base.
+
+## Integração do checkpoint 24 — 03/12/2026
+
+O pacote cumulativo foi conciliado com F147 e checkpoints 08/12. O runtime pode migrar imagens residentes compatíveis entre usos de cor/depth, ampliar mips/camadas preservando o conteúdo exclusivo do destino e copiar entre arrays e volumes lineares compatíveis. A migração exige lease de memória, um único produtor GPU e ausência de conflitos com buffers, CPU, outros contextos ou aliases repetidos. Casos incompatíveis conservam a sincronização via memória guest.
+
+Resolve e cópia de depth/stencil podem consumir uma fonte residente e selecionar camadas internas. A contagem comum validada de camadas permanece aplicada ao resolve e ao FMASK. O feedback de attachments aceita janelas contidas de arrays e slices lineares internos, usa snapshots limitados a 32 MiB e mantém a exigência de slices distintos para feedback de attachments escritos pelo draw.
+
+RGB96 Thin1DThin na GPU usa texels guest de 12 bytes e carriers RGBA32 de 16 bytes, com alpha 1 FLOAT/UINT/SINT. Foram acrescentadas validações de layout dos mips, footprints, alinhamento, tamanho e orçamento temporário; o tiler parte do backing guest para preservar padding e camadas externas à view. O caminho CPU já existente para microtiling Thin/Depth continua disponível quando a GPU não atende aos requisitos.
+
+R11G11B10_FLOAT e RGB9E5 usam storage tipado apenas quando o dispositivo anuncia suporte a dimensão, typed store e typed load quando necessário. O fallback de buffers continua disponível. Foram preservados formatos expandidos, máscaras SNORM, BC e RGB565, bem como o caminho de shaders SPIR-V → SPIRV-Cross/HLSL → DXC/DXIL.
+
+A validação encontrou e corrigiu a falta de reserva dos slots nos heaps de descritores do resolve por shader. Os slots SRV e RTV agora são reservados antes de obter seus handles, respeitando o contrato de D3D12DescriptorArena.
+
+Resultado final: [summary.json](../Build/D3D12Parity/a59142ad81304ef69db54e20de3316ea/summary.json), 121 cenários aprovados e `D3D12_VALIDATION_PASS errors=0`. O núcleo nativo não apresenta dependências do compilador Mesa nos imports/link.
+
+Validação local: núcleo UWP Release, diagnóstico existente com 108 cenários e diagnóstico temporário em `Build/Integration-checkpoint24-a67e908c-4bdd-43e3-8b7a-1d870b554798` com mais nove casos RGB96 GPU e quatro resolves residentes de slices. Os casos RGB96 comparam upload/download com CPU em FLOAT/UINT/SINT, dois mips, arrays, base de camada, volume, padding, alpha e rejeição de footprints desalinhados. Os resolves exercitam a camada 1 em RGBA8/R32_UINT com 1×/4× e recusam fonte CPU-dirty.
+
+Não foram adicionados testes de framework. A fonte OpenOrbis em `documents/hardware/image-views` inclui RGB96 float Thin1DThin; apenas a sintaxe foi checada no PC com declarações locais. Migrações, feedback e storage packed-float não tiveram todas as combinações exercitadas no diagnóstico. Não houve instalação de pacote, execução de jogos ou validação em Xbox/PS4 nesta integração.
+
+
+## Checkpoint 12 — 02/12/2026
+
+Integradas as diferenças cumulativas dos checkpoints 09–12 sobre F147/checkpoint
+08, sem substituir o renderer atual pelos arquivos antigos da origem.
+
+- Depth/stencil: suporte consultado e armazenado por formato/número de amostras.
+  D16S8 e stencil sem depth podem usar D24S8 quando D32S8 não atende às
+  capacidades necessárias. D32 float guest não é reduzido a D24. As views de
+  cada plano e as conversões de D16/D24 acompanham o formato nativo escolhido.
+  D24 MSAA usa R32_FLOAT intermediário; os copies de uma amostra preservam o
+  byte superior guest. O stencil mantém R8_UINT e o fallback de escrita por bits.
+- BC: seleção do caminho raw para dimensões não alinhadas quando OPTIONS8 não
+  permite a view nativa; endereçamento direto de BC linear sem tabela por bloco;
+  palette de três cores BC1, interpolação normalizada BC3/4/5 e alfa linear em
+  BC sRGB. Mips e tabelas de endereços usam arredondamento para blocos completos.
+- Apresentação: seleção de mip/slice de texturas residentes e captura de buffers
+  GPU lineares nos formatos de VideoOut suportados. O snapshot só usa um dono
+  inequívoco, com backing contíguo e intervalos de escrita completos; fontes
+  sujas, incompatíveis ou conflitantes seguem para o caminho de memória guest.
+  A cópia respeita o pitch das linhas e entrega um buffer compartilhado.
+
+Os novos testes reproduziram e motivaram duas correções adicionais: o layout BC
+linear deixava a altura mínima de tiled maior que a própria alocação; a expansão
+RGB565 usava o deslocamento de 5 bits também no canal verde de 6 bits. As correções
+atuam no layout e no codec, sem exceções para jogos ou shaders específicos.
+
+A matriz atual tem 108 cenários no mesmo processo: 44 de rasterização, 15 de
+views tipadas, 8 de formatos convertidos, 12 de depth/stencil, 6 de saída SNORM,
+9 de BC compartilhado via GCN → SPIR-V → HLSL → DXIL, 9 de apresentação residente
+e 5 de seleção/rejeição de subrecursos. O grupo de apresentação usa
+CommandRuntime, GPU writes, snapshot, handle compartilhado e readback; os casos
+de mip/slice verificam a seleção de ImageCache. As filas de debug dos dispositivos
+usados pelos runtimes de diagnóstico também são verificadas.
+
+A matriz PC não força uma falha de capacidade D32S8 para validar o fallback
+D16S8→D24S8 completo, nem substitui execução em Xbox/PS4 ou testes de jogos. Os
+probes OpenOrbis de formatos foram ampliados para BC; a checagem local é somente
+de sintaxe, com declarações auxiliares, sem link ou execução de homebrew.
+O caminho nativo continua sem Mesa e sem dependência do GDK. Nenhum pacote é
+instalado pelo script.
+
+Validação local concluída em Build/D3D12Parity/c0e6285220dc4319be8115c4bdc58f68/:
+núcleo Release compilado, 108 cenários aprovados e zero erros D3D12. As fontes
+OpenOrbis passaram somente pela checagem de sintaxe com declarações auxiliares.
+
+
+## Integração F147 e checkpoint 08 — 02/12/2026
+
+Foram combinadas as melhorias nativas de ZIP-cumulativo-F147 e
+ShadPS4-UWP-D3D12-checkpoint-08, preservando as alterações locais. Os arquivos
+exclusivos do renderer Vulkan da origem não foram transplantados; as dependências
+compartilhadas necessárias incluem tiling RGB96, seleção de camadas, scissors
+e classificação de primitivas AMDGPU.
+
+- Formatos: R8/RG8 sRGB com representação RGBA8, 5551, 10:10:10:2 SINT/SNORM,
+  RGB96, upload/readback e operações lógicas. RGB96 mantém formato de vertex
+  input separado da representação física de textura.
+- Imagens: seleção de slices para resolve, cópias por região e família de
+  formato, snapshots de feedback e famílias typeless existentes.
+- Draw: área comum de attachments, scissors limitados, offsets e indiretos,
+  depth bounds/clamp, descarte, restart e fallback de constant-alpha em MRT,
+  conforme as condições explícitas das políticas importadas.
+- Depth/stencil: estados independentes por plano, clears com descritor separado
+  restritos à área comum, depth amostrado somente leitura com stencil separado,
+  D16S8 promovido a D32S8 e transferências MSAA. O caminho por bits de stencil
+  permanece disponível sem exportação nativa de StencilRef.
+- Capacidades: consulta de barycentrics e filtro anisotrópico point-mip com
+  lowering quando necessário. Os shaders nativos continuam exclusivamente em
+  SPIR-V → SPIRV-Cross → HLSL → DXC → DXIL, sem compilador Mesa ou GDK.
+
+A integração corrigiu incompatibilidades de tipos das origens, constantes de
+resolve sRGB, resolve inteiro sem FMASK, requisitos de leitura de formatos
+inteiros e seleção do carrier UINT para exports SNORM compactados. O cache
+mantém identidade por formato quando a representação física exige conversão.
+
+O script Testar-ParidadeD3D12.ps1 reúne 83 cenários no PC: 44 de rasterização,
+15 de views tipadas, 8 de formatos convertidos, 10 de depth/stencil e 6 de
+saída SNORM compactada. Os grupos novos exercitam shaders de produção,
+ImageCache, uploads, barriers, clears/draws e readback. A conversão SNORM
+confirma a leitura; sua escrita usa o grupo de saída compactada para preservar
+máscaras e endpoints. A camada de debug D3D12, quando disponível, não pode
+registrar ERROR ou CORRUPTION. O script também verifica as dependências do
+binário contra compiladores Mesa.
+
+Esses diagnósticos não executam o fluxo completo PM4/CommandRuntime de um jogo,
+nem comprovam o fallback MRT, todos os resolves/cópias, todos os formatos ou
+desempenho no Xbox. Feedback com escrita no mesmo plano/slice,
+feedback depth MSAA, estados comprimidos de metadata, EQAA e stream-out
+ordenado com múltiplas invocações continuam com restrições. Os probes OpenOrbis
+de R8/RG8 sRGB, RGB96 e 5551 foram adicionados em
+documents/hardware/image-views/main.cpp; a checagem local de sintaxe usa
+declarações auxiliares e não substitui link OpenOrbis ou execução em PS4.
+Nenhum pacote foi instalado.
+
+
 Integração de 24/10/2026: [melhorias do EXODUS](EXODUS-INTEGRATION.md).
 O recompilador compartilhado recebeu correções de fluxo, PHI, barreiras de memória,
 derivadas coarse e indefinidos de 64 bits. `fast_shader_math` é opcional e permanece
@@ -103,10 +459,111 @@ O fluxo de jogo é GNM/PM4 → Liverpool → `GpuCommandSink` → `D3D12::Raster
 registro GNM quando o backend nativo está ativo. Não existe tradução de chamadas
 Vulkan para D3D12 nesse caminho.
 
-O recompilador GCN produz IR/SPIR-V compartilhado com o backend Vulkan. VS/PS/CS
-usam SPIRV-Cross → HLSL → DXC; GS e tessellation usam `CompileNativeSpirv`, via
-`spirv_to_dxil`, com validação DXIL. Portanto a DLL desse compilador continua
-necessária para esses estágios, embora o renderer não dependa de Dozen.
+O recompilador GCN produz IR/SPIR-V compartilhado com o backend Vulkan. Todos os
+estágios D3D12 usam SPIRV-Cross → HLSL → DXC → DXIL. Não há fallback para Mesa,
+carregamento de `spirv_to_dxil.dll` ou inclusão de headers Mesa no alvo nativo.
+A identidade dos caches depende do núcleo, DXC e validador DXIL; o compilador
+Mesa não participa mais dela. O Dozen permanece somente no backend Vulkan.
+
+Geometry inclui emissão por stream, instâncias e conversão de coordenadas por
+vértice emitido. Hull/domain usam uma assinatura de patch comum derivada do HS,
+com domínio, particionamento e topologia explícitos. O HS executa as invocações
+sequencialmente na função de constantes do patch, preservando uma única execução
+dos efeitos de cada invocação. Os outputs por control point e por patch são
+transportados nessa assinatura; o DS os recupera antes de executar seu corpo.
+Position, PointSize, ClipDistance e CullDistance usam transporte por control
+point entre VS, HS e DS. Arrays de distância têm tamanhos independentes para
+entrada e saída; uma incompatibilidade entre a saída do HS e a entrada do DS
+é rejeitada. PointSize é preservado como um varying `PSIZE` no HLSL.
+
+Essa implementação de tessellation transporta interfaces float32/int32/uint32,
+matrizes float de até quatro colunas e arrays de dimensões literais. Arrays e
+colunas são linearizados em até 32 vetores por campo, preservando as dimensões
+para validar a ligação entre estágios. O transporte usa um payload denso de
+palavras de 32 bits, com bitcasts na entrada e saída, para evitar um registro
+inteiro por elemento de arrays escalares. Tipos, bits e dimensões permanecem
+independentes desse empacotamento. Permanece limitada a uma assinatura de
+até 128 escalares, HS sem barreiras e sem operações de
+subgrupo. Casos fora desse contrato são rejeitados, não compilados com resultado
+aproximado nem enviados ao Mesa. Isso pode restringir shaders antes aceitos pelo
+caminho Mesa. Não se afirma equivalência de tessellation ou desempenho em jogos.
+
+O conjunto `scripts/Testar-ParidadeD3D12.ps1` exercita campos float/uint por control
+point e int por patch pelo caminho SPIR-V → HLSL → DXIL, cria um pipeline
+VS/HS/DS/PS e verifica um draw offscreen por readback. Os padrões incluem bits
+altos e valores negativos, para detectar conversões numéricas que perderiam bits.
+Também combina arrays por control point, arrays multidimensionais por patch e
+arrays de matrizes não quadradas. Interfaces com o mesmo número de elementos,
+mas dimensões diferentes, são rejeitadas antes do DXC.
+Três draws verificam os builtins: transporte dos valores produzidos pelo VS,
+recorte com ClipDistance negativa e descarte com CullDistance negativa. O DS
+usa duas distâncias de saída e uma de entrada, cobrindo tamanhos independentes.
+O draw de tessellation cobre o transporte de PointSize. Um draw adicional usa
+o helper de expansão de pontos da produção e confere a superfície inteira
+para tamanhos de 1, 3 e 5 pixels, perspectiva com W=2 e clipping do centro,
+profundidade e clip/cull distances.
+O mesmo conjunto inclui arrays escalares float/int/uint, zero negativo e NaN
+com payload conhecido, verificando os bits após o transporte pelo patch.
+Essa evidência no PC não substitui a comparação OpenOrbis no PS4.
+
+Point lists nativas, saídas point de GS e domínio point de tessellation
+selecionam expansão por geometry shader. O tamanho vem de `PSIZE`, com 1 pixel
+quando o campo não existe. Cada ponto gera um quadrado no viewport selecionado,
+preservando atributos e PrimitiveID. O centro é recortado antes da expansão;
+os quads mantêm as distâncias de clip/cull. A orientação dos quads é
+normalizada no estado de rasterização: preenchimento
+sólido, culling desativado e frente consistente com os cantos gerados. Assim,
+FrontFacing e a seleção frontal do stencil seguem a regra para pontos,
+independentemente da orientação guest. Essa regra corresponde a
+[FrontFacing para primitivas não poligonais no Vulkan](https://docs.vulkan.org/refpages/latest/refpages/source/FrontFacing.html).
+As variantes de fragment shader que fixam a face nos passes de polígonos
+preservam seus bindings de recursos no cache.
+Linhas não poligonais expandidas usam a mesma normalização de frente, culling
+e preenchimento, incluindo os passes por face. O runtime recebe explicitamente
+se a saída é uma primitiva de linha; isso mantém distinta a classificação de
+wireframe poligonal. A classificação de saída sem GS/tessellation também
+considera o tipo guest, em vez de tratar pontos e linhas como triângulos.
+
+Havendo GS ou tessellation, a
+expansão reutiliza o caminho de captura/reexecução. O diagnóstico também cobre
+GS point com stream-out, contador de oito registros, reexecução indireta e
+verificação de PrimitiveID por pixel, usando GpuCommands da produção. A
+interface de reexecução transporta PrimitiveID em uma semântica dedicada;
+não consome TEXCOORD32, rejeitado pelo alinhador de atributos guest.
+ViewportArrayIndex e RenderTargetArrayIndex também usam semânticas comuns no
+VS de reexecução e são restaurados no GS final. Isso dispensa exports de sistema
+de viewport/camada pelo VS nesse caminho. Helpers de ponto, linha e point fill
+recebem explicitamente o modo de reexecução; a renderização direta mantém sua
+interface original. Quando não há expansão, um GS de passagem restaura os
+índices antes da rasterização, inclusive nos passes por face.
+Arrays de builtins de entrada do GS são separados dos outputs, incluindo
+PointSize e clip/cull distances. Após o DS, uma passagem de captura preserva o
+PrimitiveID fornecido pelo tessellator antes da reexecução. A ligação com o PS
+preenche os exports não consumidos anteriores a PrimitiveID, mantendo seu
+registro mesmo quando o fragment shader não lê PointSize ou clip/cull distances.
+Dois patches sobrepostos foram comparados entre rasterização direta e captura
+indireta, com PrimitiveID codificado na cor: 24 pontos capturados e superfícies
+idênticas. VS/HS/DS/GS/PS desse conjunto usam SPIR-V → HLSL → DXIL.
+O teste não executa todo o CommandRuntime nem substitui execução no console. Point fill de
+polígonos e combinações de depth gating
+permanecem fora dessa extensão.
+
+O conjunto possui 44 cenários de rasterização: onze casos nas duas orientações
+e com 1/4 amostras. Pontos usam stencil frontal permissivo e traseiro rejeitado;
+os shaders conferem FrontFacing. MSAA4 é resolvido antes do readback. Esse grupo
+passou junto dos 15 cenários de formato e do build Release no PC.
+Os casos adicionais usam viewport 1 e camada 1, verificando seus pixels e a
+preservação da camada 0, com expansão e GS de passagem, incluindo MSAA4 e
+resolve por camada. O DXIL do VS de reexecução não exporta os índices de sistema.
+Linhas contínuas e tracejadas de 3 pixels, em sentidos opostos e com perspectiva,
+também passam por captura e reexecução no viewport/camada 1. A referência por
+pixel confere cobertura, tracejado 0x5555, PrimitiveID, FrontFacing e stencil.
+
+Validação local desta alteração: núcleo UWP Release compilado e módulos de
+diagnóstico VS/PS/CS/GS/HS/DS convertidos para HLSL e aceitos pelo DXC em SM 6.4.
+O GS inclui duas invocações. Esses diagnósticos não executam jogos nem comprovam
+renderização correta. O homebrew em `hardware/tessellation` inclui FracOdd e
+FracEven para comparação com PS4 e ainda requer execução em hardware.
 
 O runtime e o apresentador possuem seus próprios contextos D3D12. O VideoOut
 pode receber snapshot imutável da textura residente por recurso compartilhado;
@@ -166,10 +623,10 @@ As capacidades efetivamente reportadas no Xbox precisam ser confirmadas no
 próprio dispositivo. Suporte a SM6.4 não comprova, isoladamente, wave64 fixo,
 posições programáveis ou todos os formatos de UAV.
 
-RGB96 tiled é rejeitado deliberadamente; os formatos expandidos usam o contrato
-linear documentado na integração anterior. Não é uma tarefa concluída por
-inventar um layout tiled. A referência correta para um eventual caso guest
-válido deve preceder qualquer ampliação dessa restrição.
+RGB96 tiled usa o microtiling 1D suportado pelo caminho CPU. O caminho GPU
+valida adicionalmente o layout Thin1DThin de uma amostra, os mips e os footprints
+do carrier RGBA32, conforme a integração do checkpoint 24. Outros layouts
+continuam sujeitos à rejeição explícita.
 
 ## Sincronização e residência: o que realmente mudou
 
@@ -308,7 +765,8 @@ limites de imagem, footprint e dispositivo. Depth/stencil com planos especiais,
 promoção D16/S8, formatos/layouts incompatíveis e falta de scratch conservam os
 caminhos CPU anteriores. A representação nativa expandida de logic ops continua
 com 16 bytes por texel; P05 reduz sua formatação/cópias, sem alterar essa precisão.
-Não há suporte novo para renderizar/comprimir BC por shader nem para RGB96 tiled.
+A compressão/renderização BC por shader continua pendente. O suporte RGB96
+tiled está descrito na integração do checkpoint 24.
 
 O limite guest `max_index_size` delimita a view de índices sem reduzir a contagem
 do draw. Leituras além da capacidade ou do prefixo com backing mapeado retornam
@@ -486,7 +944,7 @@ o lowering raw já implementado, sem remover as validações de operação/forma
 O backend continua em SM6.4. [Capacidades typed UAV](https://learn.microsoft.com/en-us/windows/win32/direct3d12/typed-unordered-access-view-loads).
 
 Isso não fecha toda a F21: o caminho raw ainda limita tabelas a imagens de 16 MiB
-e ao orçamento de descritores, rejeita RGB96 tiled e operações/formatos sem
+e ao orçamento de descritores, rejeita layouts RGB96 não suportados e operações/formatos sem
 packing/lowering, e não resolve as dependências de metadata ou feedback de
 attachments com escrita. Os testes de uso, layout e ordem permanecem necessários
 para cada combinação; a presença em `ConvertFormat` não prova suporte completo.

@@ -12,6 +12,11 @@
 #include <chrono>
 #include <winrt/base.h>
 #include "core/memory.h"
+#include "common/io_file.h"
+#include "common/path_util.h"
+#include "common/scope_exit.h"
+#include "video_core/renderdoc.h"
+#include <stb_image_write.h>
 #include "common/logging/log.h"
 #include "uwp/resident_conversion.h"
 #include "uwp/session.h"
@@ -109,11 +114,7 @@ VideoCore::FrameHandle D3D12Presenter::PrepareFrame(
     if (presenter_profile.enabled)
         presenter_profile.Record("presenter_cpu_bytes", 128, 0, info.guest_size);
     std::vector<u8> guest(info.guest_size), linear(info.guest_size);
-    {
-        auto* memory = Core::Memory::Instance();
-        Core::MemoryManager::GuestCopyScope scope{memory};
-        memory->CopySparseMemory(address, guest.data(), guest.size());
-    }
+    Core::Memory::Instance()->CopySparseMemory(address, guest.data(), guest.size());
     VideoCore::ConvertTiling(guest, linear, info, false);
     frame->pixels.resize(u64(frame->width) * frame->height * pixel_bytes);
     for (u32 row = 0; row < frame->height; ++row) {
@@ -671,11 +672,68 @@ void D3D12Presenter::RenderFrame() {
                                                   EmulatorSettings.GetRcasAttenuation() / 1000.f);
         commands->CopyResource(buffers[index].Get(), filtered);
     }
+    D3D12Resource capture_buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT capture_footprint{};
+    u64 capture_bytes{};
+    const bool capture_requested = VideoCore::ConsumePresentationCaptureRequest();
+    SCOPE_EXIT {
+        if (capture_requested)
+            VideoCore::CompletePresentationCapture();
+    };
+    if (capture_requested && format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        const auto description = buffers[index]->GetDesc();
+        context.Device()->GetCopyableFootprints(&description, 0, 1, 0, &capture_footprint,
+                                                nullptr, nullptr, &capture_bytes);
+        winrt::check_hresult(resources.CreateBuffer(capture_bytes, D3D12_HEAP_TYPE_READBACK,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, capture_buffer));
+        encoder.Transition(buffers[index].Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+        source.pResource = buffers[index].Get();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        destination.pResource = capture_buffer.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = capture_footprint;
+        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    }
     encoder.Transition(buffers[index].Get(), D3D12_RESOURCE_STATE_PRESENT);
     winrt::check_hresult(commands->Close());
     const auto ticket = context.Submit(commands);
     command_frame.fence = ticket;
     command_frame.submitted_frame = last_frame;
+    if (capture_buffer.Get()) {
+        context.Wait(ticket);
+        void* mapped{};
+        const D3D12_RANGE range{0, static_cast<SIZE_T>(capture_bytes)};
+        winrt::check_hresult(capture_buffer->Map(0, &range, &mapped));
+        std::vector<u8> pixels(u64(width) * height * 4);
+        for (u32 row = 0; row < height; ++row)
+            std::memcpy(pixels.data() + u64(row) * width * 4,
+                        static_cast<const u8*>(mapped) + capture_footprint.Offset +
+                            u64(row) * capture_footprint.Footprint.RowPitch,
+                        u64(width) * 4);
+        const D3D12_RANGE empty{0, 0};
+        capture_buffer->Unmap(0, &empty);
+        const auto path = Common::FS::GetUserPath(Common::FS::PathType::ScreenshotsDir) /
+                          ("native-" + std::to_string(GetTickCount64()) + ".png");
+        Common::FS::IOFile file{path, Common::FS::FileAccessMode::Create};
+        const auto callback = [](void* output, void* data, int size) {
+            static_cast<Common::FS::IOFile*>(output)->WriteRaw<u8>(data, static_cast<size_t>(size));
+        };
+        auto trace_path = path;
+        trace_path.replace_extension(".json");
+        Common::FS::IOFile trace_file{trace_path, Common::FS::FileAccessMode::Create};
+        if (trace_file.IsOpen()) {
+            const auto trace = VideoCore::PresentationTraceSnapshot();
+            trace_file.WriteRaw<u8>(trace.data(), trace.size());
+        }
+        if (file.IsOpen() &&
+            stbi_write_png_to_func(callback, &file, width, height, 4, pixels.data(), width * 4))
+            LOG_INFO(Core, "Native presentation capture: {}", path.string());
+        else
+            LOG_ERROR(Core, "Native presentation PNG capture failed: {}", path.string());
+    } else if (capture_requested) {
+        LOG_WARNING(Core, "Native presentation PNG capture requires SDR RGBA8 output");
+    }
     ProfileSample(presenter_profile, "swapchain_present", 128,
                   [&] { winrt::check_hresult(swapchain->Present(1, 0)); });
 }

@@ -119,18 +119,18 @@ void ShadPS4Host::Initialize(const std::wstring& user_directory, uint32_t width,
     set_log_callback(Log, this);
     set_error_callback(ReportError, nullptr);
     const auto values = Windows::Storage::ApplicationData::Current->LocalSettings->Values;
-    graphics_backend = SHADPS4_GRAPHICS_VULKAN_DOZEN;
-    if (!values->HasKey(L"shadps4.graphics.dozen_default.v1")) {
+    graphics_backend = SHADPS4_GRAPHICS_D3D12_NATIVE;
+    if (!values->HasKey(L"shadps4.graphics.d3d12_default.v1")) {
         try {
-            values->Insert(L"shadps4.graphics.backend", ref new Platform::String(L"dozen"));
-            values->Insert(L"shadps4.graphics.dozen_default.v1", true);
+            values->Insert(L"shadps4.graphics.backend", ref new Platform::String(L"d3d12"));
+            values->Insert(L"shadps4.graphics.d3d12_default.v1", true);
         } catch (Platform::Exception^ exception) {
             UwpDiagnostics::Record("graphics_default_save_failed", exception->HResult);
         }
     } else if (values->HasKey(L"shadps4.graphics.backend")) {
         const auto selected = dynamic_cast<Platform::String^>(values->Lookup(L"shadps4.graphics.backend"));
-        if (selected && selected == L"d3d12")
-            graphics_backend = SHADPS4_GRAPHICS_D3D12_NATIVE;
+        if (selected && selected == L"dozen")
+            graphics_backend = SHADPS4_GRAPHICS_VULKAN_DOZEN;
     }
     UwpDiagnostics::Record("graphics_backend selected", graphics_backend);
     const auto set_backend = Resolve<decltype(&shadps4_set_graphics_backend)>("shadps4_set_graphics_backend");

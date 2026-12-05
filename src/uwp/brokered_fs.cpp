@@ -239,6 +239,89 @@ BrokeredFile::~BrokeredFile() {
     }
 }
 
+s64 BrokeredFile::ReadQueued(void* data, u64 size) {
+    struct Request {
+        HANDLE file{};
+        OVERLAPPED operation{};
+        winrt::handle event;
+        std::unique_ptr<u8[]> buffer;
+        DWORD count{};
+        bool active{};
+        bool eof{};
+        ~Request() {
+            if (active) {
+                CancelIoEx(file, &operation);
+                DWORD transferred{};
+                GetOverlappedResult(file, &operation, &transferred, TRUE);
+            }
+        }
+    };
+    const auto chunk = std::min<u64>(read_chunk_size, size);
+    std::array<Request, 2> requests;
+    for (auto& request : requests) {
+        request.file = handle;
+        request.event.attach(CreateEventExW(nullptr, nullptr, CREATE_EVENT_MANUAL_RESET,
+                                            EVENT_ALL_ACCESS));
+        winrt::check_bool(static_cast<bool>(request.event));
+        request.buffer = std::make_unique_for_overwrite<u8[]>(chunk);
+    }
+    u64 submitted{};
+    const auto start = position;
+    const auto submit = [&](Request& request) {
+        if (submitted == size)
+            return;
+        request.operation = {};
+        const auto offset = start + submitted;
+        request.operation.Offset = static_cast<DWORD>(offset);
+        request.operation.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        request.operation.hEvent = request.event.get();
+        request.count = static_cast<DWORD>(std::min<u64>(chunk, size - submitted));
+        winrt::check_bool(ResetEvent(request.event.get()));
+        DWORD transferred{};
+        if (!ReadFile(handle, request.buffer.get(), request.count, &transferred,
+                      &request.operation)) {
+            const auto error = GetLastError();
+            if (error == ERROR_HANDLE_EOF) {
+                request.eof = true;
+                submitted = size;
+                return;
+            }
+            if (error != ERROR_IO_PENDING)
+                winrt::throw_hresult(HRESULT_FROM_WIN32(error));
+        }
+        request.active = true;
+        submitted += request.count;
+    };
+    submit(requests[0]);
+    submit(requests[1]);
+    u64 total{};
+    size_t index{};
+    while (total < size) {
+        auto& request = requests[index];
+        if (request.eof)
+            break;
+        DWORD transferred{};
+        if (!GetOverlappedResult(handle, &request.operation, &transferred, TRUE)) {
+            const auto error = GetLastError();
+            if (error == ERROR_HANDLE_EOF)
+                break;
+            winrt::throw_hresult(HRESULT_FROM_WIN32(error));
+        }
+        request.active = false;
+        auto* destination = static_cast<u8*>(data) + total;
+        const auto residency = AddressSpace::AcquireHostAccess(destination, transferred);
+        std::memcpy(destination, request.buffer.get(), transferred);
+        total += transferred;
+        position = start + total;
+        if (transferred != request.count)
+            break;
+        submit(request);
+        index ^= 1;
+    }
+    position = start + total;
+    return static_cast<s64>(total);
+}
+
 s64 BrokeredFile::Transfer(void* data, u64 size, bool write) {
     std::scoped_lock lock{mutex};
     if ((!data && size) || size > static_cast<u64>(std::numeric_limits<s64>::max()) ||
@@ -248,6 +331,8 @@ s64 BrokeredFile::Transfer(void* data, u64 size, bool write) {
     if (write && IsReadOnly()) {
         winrt::throw_hresult(E_ACCESSDENIED);
     }
+    if (!stream && !write && size >= 128 * 1024)
+        return ReadQueued(data, size);
     if (write && mode == SHADPS4_FILE_APPEND) {
         position = Size();
         if (position > static_cast<u64>(INT64_MAX) - size) {

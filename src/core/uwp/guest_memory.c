@@ -158,7 +158,7 @@ int uwp_memory_init(uint64_t bytes, uint64_t direct, uintptr_t canonical, const 
     runtime_memory_reserve();
     const char* swap_flag = getenv("SHADPS4_UWP_SWAP");
     uwp_swap_disabled = !enabled || (swap_flag && *swap_flag == '0');
-    uwp_swap_disk_budget = uwp_swap_disk_ceiling = UINT64_C(4096) << 20;
+    uwp_swap_disk_budget = uwp_swap_disk_ceiling = UWP_SWAP_FILE_MAX_BYTES;
     const char* budget = getenv("SHADPS4_UWP_SWAP_DISK_MB");
     unsigned long long mb = budget ? strtoull(budget, NULL, 10) : 0;
     if (mb >= 64 && mb <= 8192)
@@ -384,6 +384,33 @@ void uwp_memory_report(void) {
     MEMORY_BEGIN();
     uwp_memory_report_internal();
     MEMORY_END();
+}
+
+int uwp_memory_query(uintptr_t address, UwpMemoryQuery* query) {
+    if (!query) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memset(query, 0, sizeof(*query));
+    MEMORY_BEGIN(0);
+    UwpPage* page = uwp_page(address);
+    if (!page || !page->mapped) {
+        MEMORY_END();
+        return 0;
+    }
+    const UwpPhysical* physical = &uwp_physical[page->physical / PAGE];
+    query->physical_offset = page->physical + address % PAGE;
+    query->protection = page->protection[(address % PAGE) / 4096];
+    query->aliases = physical->references;
+    query->leases = physical->leases;
+    query->resident = page->committed || page->kind == 2 || page->kind == 3;
+    query->shared = physical->section != NULL;
+    query->pageable = page->pageable && query->resident &&
+                      (page->kind == 1 || page->kind == 3) &&
+                      physical->references == 1 && !physical->section &&
+                      !physical->pinned && !physical->leases;
+    MEMORY_END();
+    return 1;
 }
 
 void uwp_memory_shutdown(void) {

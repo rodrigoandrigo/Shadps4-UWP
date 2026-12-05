@@ -1,10 +1,22 @@
 # RAM compartilhada e limites de visões
 
+A transferência usa 2 MiB + 37 bytes e solicita mais 64 bytes na leitura para
+verificar EOF, cauda parcial e sentinelas pelo segundo alias. Essa variante
+precisa ser compilada com OpenOrbis e comparada entre PS4 e emulador; não foi
+executada em hardware nesta atualização.
+
 Adicione `main.c` a um projeto console OpenOrbis com libkernel. Execute o mesmo
 homebrew no PS4 e no emulador. A fonte aloca 16 MiB de memória direta, cria dois
 aliases, verifica dados a cada 64 KiB, altera a proteção de uma subfaixa e remapeia
 uma janela de 64 KiB no endereço original. O resultado esperado é
 `RAM_ALIAS_WINDOWS result=PASS`.
+
+Antes de tocar a primeira visão ou criar o segundo alias, altera uma página de
+4 KiB para leitura e depois leitura/escrita. Isso também cobre o pedido de
+proteção antes do commit sob demanda no emulador. Essa variante ainda exige
+compilação com OpenOrbis e execução comparativa no PS4.
+Em seguida grava uma sentinela, remove e recria a visão antes do segundo alias,
+conferindo a preservação dos dados da memória direta ainda alocada.
 
 A etapa de I/O grava um trecho de um alias em
 `/data/ram-alias-windows.bin`, zera a RAM pelo outro alias, aguarda 1,5 segundo

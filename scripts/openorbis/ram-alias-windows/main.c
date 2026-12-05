@@ -21,6 +21,19 @@ int main(void) {
     void* second = 0;
     int failed = sceKernelMapDirectMemory(&first, size, 3, 0, physical, 65536) != 0;
     if (!failed)
+        failed = sceKernelMprotect(first, 4096, 1) != 0 ||
+                 sceKernelMprotect(first, 4096, 3) != 0;
+    if (!failed) {
+        *(volatile uint64_t*)first = 0x1122334455667788ull;
+        failed = sceKernelMunmap(first, size) != 0;
+        if (!failed) {
+            first = 0;
+            failed = sceKernelMapDirectMemory(&first, size, 3, 0, physical, 65536) != 0;
+        }
+        if (!failed)
+            failed = *(volatile uint64_t*)first != 0x1122334455667788ull;
+    }
+    if (!failed)
         failed = sceKernelMapDirectMemory(&second, size, 3, 0, physical, 65536) != 0;
     if (!failed) {
         volatile uint64_t* writer = first;
@@ -50,16 +63,22 @@ int main(void) {
         if (!io) {
             failed = 1;
         } else {
-            const size_t transfer = sizeof(copied);
+            const size_t transfer = (2u << 20) + 37;
+            for (size_t i = 0; i < transfer; ++i)
+                pattern[i] = (uint8_t)(i ^ 0xa5);
             if (fwrite((char*)second + 0x7e8000, 1, transfer, io) != transfer || fflush(io))
                 failed = 1;
             memset((char*)first + 0x7e8000, 0, transfer);
+            memset((char*)first + 0x7e8000 + transfer, 0x6d, 64);
             sceKernelUsleep(1500000);
             if (fseek(io, 0, SEEK_SET) ||
-                fread((char*)first + 0x7e8000, 1, transfer, io) != transfer)
+                fread((char*)first + 0x7e8000, 1, transfer + 64, io) != transfer)
                 failed = 1;
             for (unsigned i = 0; i < transfer; ++i)
                 if (((volatile uint8_t*)second)[0x7e8000 + i] != (uint8_t)(i ^ 0xa5))
+                    failed = 1;
+            for (size_t i = 0; i < 64; ++i)
+                if (((volatile uint8_t*)second)[0x7e8000 + transfer + i] != 0x6d)
                     failed = 1;
             if (fclose(io))
                 failed = 1;

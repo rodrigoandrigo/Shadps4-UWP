@@ -42,7 +42,9 @@ void Bake(uint8_t *destination, std::vector<uint32_t> code, uint64_t hash) {
                               0};
   std::memcpy(destination + 0x800, &info, sizeof(info));
 }
-bool Measure(uint8_t *bytes, uint32_t kind, bool onchip, uint32_t &hash) {
+bool Measure(uint8_t *bytes, uint32_t kind, bool onchip, uint32_t &hash,
+             bool flip_x = false, bool extended_depth = false,
+             bool reversed_depth = false) {
   auto *target = bytes + 0x200000;
   std::memset(target, 0, 4096);
   std::memset(bytes + 0x300000, 0, 0x300000);
@@ -182,8 +184,16 @@ bool Measure(uint8_t *bytes, uint32_t kind, bool onchip, uint32_t &hash) {
   }
   context(0xa0b4, 0);
   context(0xa0b5, 0x3f800000);
-  const uint32_t viewport[]{0x41000000, 0x41000000, 0xc1000000,
-                            0x41000000, 0x3f800000, 0};
+  const uint32_t viewport[]{flip_x ? 0xc1000000u : 0x41000000u,
+                            0x41000000,
+                            0xc1000000,
+                            0x41000000,
+                            reversed_depth   ? 0xbf800000u
+                            : extended_depth ? 0x40000000u
+                                             : 0x3f800000u,
+                            reversed_depth   ? 0x3f800000u
+                            : extended_depth ? 0xbf000000u
+                                             : 0u};
   for (uint32_t i = 0; i < 6; ++i)
     context(0xa10f + i, viewport[i]);
   context(0xa318, uint32_t(uintptr_t(target) >> 8));
@@ -224,8 +234,10 @@ bool Measure(uint8_t *bytes, uint32_t kind, bool onchip, uint32_t &hash) {
         hash = (hash ^ target[(y * 64 + x) * 4 + c]) * 16777619;
   uint32_t counter{};
   std::memcpy(&counter, bytes + 0x500000, 4);
-  std::printf("FACE_CASE onchip=%u kind=%u hash=%08x counter=%u submit=%08x\n",
-              onchip, kind, hash, counter, uint32_t(rc));
+  std::printf("FACE_CASE onchip=%u kind=%u flip_x=%u extended_depth=%u "
+              "reversed_depth=%u hash=%08x counter=%u submit=%08x\n",
+              onchip, kind, flip_x, extended_depth, reversed_depth, hash,
+              counter, uint32_t(rc));
   return rc >= 0 && counter == 1;
 }
 } // namespace
@@ -257,6 +269,27 @@ int main() {
         empty *= 16777619;
       pass &= offchip == empty;
     }
+  }
+  for (uint32_t kind = 0; kind < 4; ++kind) {
+    uint32_t offchip{}, onchip{};
+    if (!Measure(bytes, kind, false, offchip, true) ||
+        !Measure(bytes, kind, true, onchip, true))
+      return 1;
+    pass &= offchip == onchip;
+  }
+  for (uint32_t kind = 0; kind < 4; ++kind) {
+    uint32_t normal{}, extended{};
+    if (!Measure(bytes, kind, false, normal) ||
+        !Measure(bytes, kind, false, extended, false, true))
+      return 1;
+    pass &= normal == extended;
+  }
+  for (uint32_t kind = 0; kind < 4; ++kind) {
+    uint32_t normal{}, reversed{};
+    if (!Measure(bytes, kind, false, normal) ||
+        !Measure(bytes, kind, false, reversed, false, false, true))
+      return 1;
+    pass &= normal == reversed;
   }
   std::printf("FACE_RESULT %s\n", pass ? "PASS" : "FAIL");
   sceKernelMunmap(memory, AllocationSize);

@@ -1,5 +1,44 @@
 # Memória UWP
 
+## Referência GDK sem dependência do GDK
+
+As referências de alocação e aliases são implementadas pelas abstrações UWP
+existentes: proteção CPU por subpágina, backing físico lógico de 16 KiB,
+promoção para seção compartilhada e leases que acompanham os acessos CPU/GPU.
+Não são usados `XMem*`, páginas físicas do Game OS ou bibliotecas Xbox do GDK.
+Os atributos de cache e as páginas nativas de 64 KiB/2 MiB do GDK não são
+impostos à memória guest do PS4.
+
+`uwp_memory_query` consulta uma página sem provocar seu commit. Informa offset
+físico lógico, proteção, referências, leases, residência, compartilhamento e
+elegibilidade para paginação. Falhas de aquisição de acesso host registram esse
+estado. O boot registra working set privado/total, limite esperado e limite
+efetivo do processo.
+
+Antes de iniciar o guest, o núcleo solicita 4996 MiB pela API UWP quando o limite
+atual é menor. A solicitação pode ser recusada pelo sistema. Não existe um teto
+fixo de 4700 MiB no código, e o pager continua respeitando o limite efetivamente
+concedido, inclusive quando muda durante a sessão.
+
+O pool D3D12 tenta reutilizar staging antes de alocar. Sob pressão, libera
+entradas ociosas somente quando sua fence já terminou, preservando os recursos
+em uso. As barriers e leases existentes continuam responsáveis por ordenação,
+coerência e duração dos acessos; não são substituídas por APIs nativas do GDK.
+
+Leituras brokered por handle de pelo menos 128 KiB usam até duas operações
+overlapped, com no máximo 1 MiB de staging por operação. A fila cobre somente
+o intervalo solicitado. EOF, transferências parciais e exceções encerram as
+operações pendentes antes de liberar seus buffers. Streams WinRT e escritas
+mantêm seus caminhos existentes. Esse mecanismo usa APIs UWP/Win32 disponíveis,
+sem DirectStorage ou descompressão de hardware do GDK.
+
+Validação local: núcleo Release compilado; diagnóstico nativo, sem instalação de
+pacote, verificou 18 leituras por handle com offsets desalinhados, múltiplos
+chunks, EOF, posição final e sentinelas. A validação não mede desempenho no Xbox,
+não confirma que o sistema conceda 4996 MiB e não valida swap acima de 4 GiB em
+hardware. O homebrew `scripts/openorbis/ram-alias-windows` inclui transferência de
+2 MiB + 37 bytes com EOF e preservação de sentinelas para comparação no PS4.
+
 O gerenciamento host UWP foi substituído pelo modelo de
 `Test-project-arena-8ac58bdb-test-project/xbox/platform/guest_memory.inc` e
 `guest_swap.inc`, incluindo `swap_codec.h` e `swap_pool_accounting.h`.
@@ -47,9 +86,9 @@ ativa e permitindo que esse caminho de recuperação seja acionado.
 
 O arquivo esparso temporário fica em `cache/swap`, com exclusão ao fechar.
 Cada registro contém uma página de 16 KiB, comprimida quando útil, com marcador
-para página zerada, fallback raw e verificação FNV. O teto padrão é 4 GiB e há
+para página zerada, fallback raw e verificação FNV. O teto padrão é 8 GiB e há
 reserva de 384 MiB no dispositivo para saves e outros arquivos. O formato de
-slots usa índices de 64 bits e limita o arquivo a 4 GiB. O pool de frames mapeados é limitado a
+slots usa índices de 64 bits e limita o arquivo a 8 GiB. O pool de frames mapeados é limitado a
 64 MiB e mantém seu compromisso de memória até o encerramento da sessão.
 O acesso guest a dados restaurados não os fixa permanentemente nem promove sua
 view para seção comprometida fora do swap. Leases adiam a retirada da view; após sua

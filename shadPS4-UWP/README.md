@@ -4,7 +4,7 @@ ShadPS4-UWP é a adaptação do emulador de PlayStation 4 shadPS4 para a Univers
 
 O aplicativo combina um frontend em C++/XAML e ImGui com o núcleo de emulação compilado como `shadPS4.dll`. A interface permite gerenciar a biblioteca de jogos, importar módulos do sistema e controlar a execução por controle ou teclado. O projeto integra o ciclo de vida UWP e o redimensionamento da janela à execução dos jogos.
 
-A renderização oferece Vulkan através do Mesa Dozen, selecionado por padrão, e um backend D3D12 nativo. O Dozen traduz Vulkan para Direct3D 12; as bibliotecas gráficas são compiladas e incluídas no pacote pelo fluxo de build.
+A renderização seleciona D3D12 nativo por padrão. Vulkan através do Mesa Dozen continua disponível nas configurações. O Dozen traduz Vulkan para Direct3D 12; as bibliotecas gráficas são compiladas e incluídas no pacote pelo fluxo de build.
 
 ## Interface
 
@@ -77,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-uwp.ps1 `
 O script configura o ambiente x64 do Visual Studio e executa estas etapas:
 
 1. Compila o SDL3 para UWP.
-2. Compila o Mesa Dozen e o compilador `spirv_to_dxil`.
+2. Compila o Mesa Dozen para o backend Vulkan.
 3. Configura e compila o núcleo `shadPS4.dll` com CMake, Ninja e clang-cl.
 4. Compila o frontend UWP e gera o pacote MSIX Bundle.
 5. Assina o pacote, verifica sua assinatura CMS e exporta o certificado público.
@@ -118,7 +118,7 @@ Os caminhos abaixo são relativos à raiz do repositório:
 | Caminho | Conteúdo |
 | --- | --- |
 | `Build/UWP-Release/` | Build CMake/Ninja do núcleo e build do SDL3. |
-| `Build/Dozen-UWP/` | Build do Mesa, incluindo `vulkan_dzn.dll` e `spirv_to_dxil.dll`. |
+| `Build/Dozen-UWP/` | Build do Mesa, incluindo `vulkan_dzn.dll` para o backend Vulkan. |
 | `shadPS4-UWP/Runtime/Release/` | Núcleo e bibliotecas de runtime utilizadas pelo frontend. |
 | `shadPS4-UWP/AppPackages/` | Pacotes `.msixbundle` e certificado público exportado pela assinatura. |
 

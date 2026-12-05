@@ -46,7 +46,8 @@ void Bake(uint8_t *destination, std::vector<uint32_t> code, uint64_t hash) {
 
 bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
              uint32_t partition, float factor, uint32_t &count,
-             uint32_t &hash) {
+             uint32_t &hash, float point_size = 0.f, bool check_facing = false,
+             bool front_ccw = false, bool viewport_layer = false, float line_width = 1.f) {
   std::memset(bytes + 0x200000, 0, 0x400000);
   const auto mov = [](uint32_t dst, uint32_t src) {
     return 0x7e000200u | (dst << 17) | src;
@@ -66,7 +67,7 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
   for (uint32_t index = 0; index < factors; ++index)
     hull.insert(hull.end(), {0xe0701000u | (index * 4), 0x10030400});
   hull.push_back(0xbf810000);
-  const std::vector<uint32_t> evaluation{
+  std::vector<uint32_t> evaluation{
       0xc20a0103,        0xbf8c0000,        mov(8, 20),
       0xd8d80000,        0x09000008,        0xbf8c0000,
       alu(8, 0, 246, 0), alu(8, 1, 246, 1), alu(3, 0, 243, 0),
@@ -74,7 +75,15 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
       mov(8, 128),       mov(12, 129),      0xe0c81000,
       0x80010c08,        0xbf8c0f70,        0xf80008cf,
       0x03020100,        0xbf810000};
-  const std::vector<uint32_t> pixel{mov(0, 242), mov(1, 128), mov(2, 128),
+  if (point_size > 0.f) {
+    std::vector<uint32_t> misc{mov(4, 255), std::bit_cast<uint32_t>(point_size)};
+    if (viewport_layer)
+      misc.insert(misc.end(), {mov(5, 129), mov(6, 129), 0xf80000d7, 0x00060504});
+    else
+      misc.insert(misc.end(), {0xf80000d1, 0x04040404});
+    evaluation.insert(evaluation.end() - 3, misc.begin(), misc.end());
+  }
+  const std::vector<uint32_t> pixel{check_facing ? 0x7e000000u | (6u << 9) | 258u : mov(0, 242), mov(1, 128), mov(2, 128),
                                     mov(3, 242), 0xf800180f,  0x03020100,
                                     0xbf810000};
   auto *ls = bytes + 0x160000;
@@ -85,8 +94,8 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
       (uint64_t(domain) << 48) | std::bit_cast<uint32_t>(factor);
   Bake(ls, local, 0xf1100001);
   Bake(hs, hull, 0xf1100002 ^ key);
-  Bake(ds, evaluation, 0xf1100003);
-  Bake(ps, pixel, 0xf1100004);
+  Bake(ds, evaluation, 0xf1100003 ^ std::bit_cast<uint32_t>(point_size) ^ (uint64_t(viewport_layer) << 36));
+  Bake(ps, pixel, 0xf1100004 ^ (uint64_t(check_facing) << 32));
   const uint32_t constants[]{16, 16, 1, 0, 0, 48, 48, 0, 0};
   std::memcpy(bytes + 0x180000, constants, sizeof(constants));
   uint32_t hs_user[16]{}, ds_user[8]{};
@@ -136,27 +145,34 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
   commands.Packet(0x79, {0x24e, 256});
   commands.Packet(0x79, {0x242, 9});
   context(0xa1b1, 0);
-  context(0xa1b3, 0x300);
-  context(0xa1b4, 0x300);
+  context(0xa1b3, check_facing ? 0x1300 : 0x300);
+  context(0xa1b4, check_facing ? 0x1300 : 0x300);
   context(0xa1b6, 0);
-  context(0xa1c3, 4);
+  context(0xa1b8, check_facing ? 1u << 24 : 0);
+  context(0xa1c3, point_size > 0.f ? 0x44 : 4);
   context(0xa1c4, 0);
   context(0xa1c5, 9);
   context(0xa200, 0);
   context(0xa202, 0x00cc0020);
   context(0xa203, 0xe00);
   context(0xa204, 1 << 19);
-  context(0xa205, (1 << 3) | (2 << 5) | (2 << 8));
+  context(0xa205, uint32_t(front_ccw) | (1 << 3) | (2 << 5) | (2 << 8));
   context(0xa280, (8 << 16) | 8);
-  context(0xa282, 8);
+  context(0xa281, 1024 << 16);
+  context(0xa282, uint32_t(line_width * 8.f));
   context(0xa206, 0x3f);
-  context(0xa207, 0);
+  context(0xa207, point_size > 0.f ? (1 << 16) | (1 << 21) |
+                    (viewport_layer ? (1 << 18) | (1 << 19) : 0) : 0);
   context(0xa292, 2);
   context(0xa08e, 15);
   context(0xa08f, 15);
   for (uint32_t reg : {0xa00c, 0xa081, 0xa090, 0xa094}) {
     context(reg, reg == 0xa00c ? 0 : 0x80000000);
-    context(reg + 1, (16 << 16) | 16);
+    context(reg + 1, (16 << 16) | (viewport_layer ? 32 : 16));
+  }
+  if (viewport_layer) {
+    context(0xa096, 0x80000000 | 16);
+    context(0xa097, (16 << 16) | 32);
   }
   context(0xa0b4, 0);
   context(0xa0b5, 0x3f800000);
@@ -164,9 +180,13 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
                             0x41000000, 0x3f800000, 0};
   for (uint32_t i = 0; i < 6; ++i)
     context(0xa10f + i, viewport[i]);
+  if (viewport_layer)
+    for (uint32_t i = 0; i < 6; ++i)
+      context(0xa115 + i, i == 1 ? std::bit_cast<uint32_t>(24.f) : viewport[i]);
   context(0xa318, uint32_t(uintptr_t(bytes + 0x200000) >> 8));
   context(0xa319, 7);
   context(0xa31a, 15);
+  context(0xa31b, viewport_layer ? 1 << 13 : 0);
   context(0xa31c, 0x8028);
   context(0xa31d, 8);
   context(0xa2f8, 0);
@@ -194,14 +214,24 @@ bool Measure(uint8_t *bytes, uint32_t domain, uint32_t topology,
   }
   std::memcpy(&count, bytes + 0x500000, 4);
   hash = 2166136261;
-  for (uint32_t y = 0; y < 16; ++y)
-    for (uint32_t x = 0; x < 16; ++x)
-      for (uint32_t c = 0; c < 4; ++c)
-        hash = (hash ^ bytes[0x200000 + (y * 64 + x) * 4 + c]) * 16777619;
+  bool selected_written{}, unselected_written{};
+  for (uint32_t layer = 0; layer < (viewport_layer ? 2u : 1u); ++layer)
+    for (uint32_t y = 0; y < 16; ++y)
+      for (uint32_t x = 0; x < (viewport_layer ? 32u : 16u); ++x)
+        for (uint32_t c = 0; c < 4; ++c) {
+          const auto value = bytes[0x200000 + layer * 4096 + (y * 64 + x) * 4 + c];
+          hash = (hash ^ value) * 16777619;
+          if (layer == 1 && x >= 16)
+            selected_written |= value != 0;
+          else
+            unselected_written |= value != 0;
+        }
+  if (viewport_layer && (!selected_written || unselected_written))
+    return false;
   std::printf("TESS_CASE domain=%u topology=%u partition=%u factor=%08x "
-              "count=%u hash=%08x\n",
+              "count=%u hash=%08x point_size=%08x facing=%u front_ccw=%u viewport_layer=%u line_width=%08x\n",
               domain, topology, partition, std::bit_cast<uint32_t>(factor),
-              count, hash);
+              count, hash, std::bit_cast<uint32_t>(point_size), uint32_t(check_facing), uint32_t(front_ccw), uint32_t(viewport_layer), std::bit_cast<uint32_t>(line_width));
   return true;
 }
 } // namespace
@@ -232,8 +262,39 @@ int main() {
                        count[partition], hash[partition]))
             return 1;
         pass &= count[0] == count[1] && hash[0] == hash[1];
+        for (uint32_t partition = 2; partition < 4; ++partition) {
+          uint32_t fractional_count{}, fractional_hash{};
+          if (!Measure(bytes, domain, topology, partition, factor,
+                       fractional_count, fractional_hash))
+            return 1;
+        }
       }
     }
+  for (float point_size : {1.f, 3.f, 5.f}) {
+    uint32_t count{}, hash{};
+    if (!Measure(bytes, 1, 0, 0, 3.1f, count, hash, point_size))
+      return 1;
+    for (bool front_ccw : {false, true}) {
+      uint32_t facing_count{}, facing_hash{};
+      if (!Measure(bytes, 1, 0, 0, 3.1f, facing_count, facing_hash, point_size, true, front_ccw))
+        return 1;
+      pass &= facing_count == count && facing_hash == hash;
+    }
+    uint32_t layer_count{}, layer_hash{};
+    if (!Measure(bytes, 1, 0, 0, 3.1f, layer_count, layer_hash, point_size, true, false, true))
+      return 1;
+  }
+  for (float line_width : {1.f, 3.f, 5.f}) {
+    uint32_t count{}, hash{};
+    if (!Measure(bytes, 0, 1, 0, 3.1f, count, hash, 0.f, false, false, false, line_width))
+      return 1;
+    for (bool front_ccw : {false, true}) {
+      uint32_t facing_count{}, facing_hash{};
+      if (!Measure(bytes, 0, 1, 0, 3.1f, facing_count, facing_hash, 0.f, true, front_ccw, false, line_width))
+        return 1;
+      pass &= facing_count == count && facing_hash == hash;
+    }
+  }
   std::printf("TESS_RESULT %s\n", pass ? "PASS" : "FAIL");
   sceKernelMunmap(memory, AllocationSize);
   sceKernelReleaseDirectMemory(physical, AllocationSize);

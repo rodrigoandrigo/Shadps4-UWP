@@ -161,12 +161,18 @@ void MntPoints::Mount(const std::filesystem::path& host_folder, const std::strin
 }
 
 void MntPoints::MountBackend(std::shared_ptr<IBackend> backend, const std::string& guest_folder) {
+    MountBackends({std::move(backend)}, guest_folder);
+}
+
+void MntPoints::MountBackends(std::vector<std::shared_ptr<IBackend>> backends,
+                              const std::string& guest_folder) {
+    ASSERT(!backends.empty());
     std::scoped_lock lock{m_mutex};
     const auto mount = RemoveTrailingSlashes(guest_folder);
     std::erase_if(m_mnt_pairs, [&](const MntPair& pair) { return pair.mount == mount; });
-    const bool read_only = backend->IsReadOnly();
-    m_mnt_pairs.emplace_back(std::filesystem::path{}, mount, read_only,
-                             std::vector<std::shared_ptr<IBackend>>{std::move(backend)});
+    const bool read_only =
+        std::ranges::all_of(backends, [](const auto& backend) { return backend->IsReadOnly(); });
+    m_mnt_pairs.emplace_back(std::filesystem::path{}, mount, read_only, std::move(backends));
 }
 
 void MntPoints::Unmount(const std::string& guest_folder) {

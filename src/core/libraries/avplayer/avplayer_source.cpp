@@ -400,6 +400,7 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
         }
     }
 
+    const bool first_frame = !m_current_video_frame.has_value();
     if (m_current_video_frame.has_value()) {
         m_video_buffers.Push(std::move(m_current_video_frame->buffer));
         m_current_video_frame.reset();
@@ -408,6 +409,16 @@ bool AvPlayerSource::GetVideoData(AvPlayerFrameInfoEx& video_info) {
 
     auto frame = m_video_frames.Pop();
     video_info = frame->info;
+    if (first_frame) {
+        const auto& video = video_info.details.video;
+        LOG_DEBUG(Lib_AvPlayer,
+                  "First video frame: buffer={} bytes={} size={}x{} pitch={} crop={},{},{},{} "
+                  "depth={}/{} timestamp={}",
+                  static_cast<const void*>(video_info.p_data), frame->buffer.Size(), video.width,
+                  video.height, video.pitch, video.crop_left_offset, video.crop_top_offset,
+                  video.crop_right_offset, video.crop_bottom_offset, video.luma_bit_depth,
+                  video.chroma_bit_depth, video_info.timestamp);
+    }
 
     m_current_video_frame = std::move(frame);
     return true;

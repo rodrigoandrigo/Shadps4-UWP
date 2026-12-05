@@ -118,6 +118,7 @@ SHADPS4_API int32_t __cdecl shadps4_shutdown(void);
 SHADPS4_API void __cdecl shadps4_flush_logs(void);
 SHADPS4_API int32_t __cdecl shadps4_check_environment(void);
 SHADPS4_API int32_t __cdecl shadps4_initialize(const ShadPS4Config* config);
+SHADPS4_API int32_t __cdecl shadps4_initialize_offscreen(const ShadPS4Config* config);
 SHADPS4_API int32_t __cdecl shadps4_run(const wchar_t* executable);
 SHADPS4_API void __cdecl shadps4_request_stop(void);
 SHADPS4_API void __cdecl shadps4_set_paused(int32_t paused);
@@ -154,6 +155,7 @@ SHADPS4_API int32_t __cdecl shadps4_mount_pkg(const char* mount, const char* sou
                                               int32_t* bootable);
 SHADPS4_API int32_t __cdecl shadps4_mount_pkg_file(const char* mount, void* file,
                                                    int32_t* bootable);
+SHADPS4_API int32_t __cdecl shadps4_mount_pkg_update_file(const char* mount, void* file);
 SHADPS4_API int32_t __cdecl shadps4_open_storage_file(void* file, uint32_t mode, uint64_t* token);
 SHADPS4_API int32_t __cdecl shadps4_open_random_access_stream(void* stream, uint32_t mode,
                                                               uint64_t* token);

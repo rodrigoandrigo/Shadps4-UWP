@@ -59,7 +59,7 @@ std::mutex api_mutex;
 std::string last_error;
 std::shared_ptr<Core::Uwp::DozenHost> presentation;
 std::shared_ptr<Core::Uwp::NativeHost> native_presentation;
-std::atomic<uint32_t> graphics_backend{SHADPS4_GRAPHICS_VULKAN_DOZEN};
+std::atomic<uint32_t> graphics_backend{SHADPS4_GRAPHICS_D3D12_NATIVE};
 std::mutex presentation_mutex;
 void* panel{};
 ShadPS4ErrorCallback error_callback{};
@@ -312,13 +312,19 @@ int32_t shadps4_check_environment() {
     return 0;
 }
 
-int32_t shadps4_initialize(const ShadPS4Config* config) {
+static int32_t InitializeCore(const ShadPS4Config* config, bool offscreen) {
     if (!config || config->size != sizeof(ShadPS4Config) || config->version != 1 ||
         !config->user_directory || !*config->user_directory ||
         (config->panel && (!config->width || !config->height || !config->attach_swapchain)) ||
         (!config->panel && config->attach_swapchain)) {
         return Fail("Invalid embedded core configuration");
     }
+    if (offscreen && (config->panel || !config->width || !config->height ||
+                      !Core::Uwp::NativeGraphicsSelected()))
+        return Fail("Offscreen presentation requires native D3D12 and a nonzero extent");
+    auto presentation_config = *config;
+    if (offscreen)
+        presentation_config.attach_swapchain = [](void*, void*) -> long { return S_OK; };
     std::unique_lock session_lock{session_mutex};
     if (state.load() != SHADPS4_UNINITIALIZED || native_presentation || presentation) {
         return Fail("The core has already been initialized or requires shutdown cleanup");
@@ -359,12 +365,12 @@ int32_t shadps4_initialize(const ShadPS4Config* config) {
         if (!config->panel && shadps4_check_environment() != 0) {
             return -1;
         }
-        if (config->panel) {
+        if (config->panel || offscreen) {
             std::scoped_lock presentation_lock{presentation_mutex};
             panel = config->panel;
             if (Core::Uwp::NativeGraphicsSelected()) {
                 native_presentation = std::make_shared<Core::Uwp::NativeHost>();
-                native_presentation->Initialize(*config);
+                native_presentation->Initialize(presentation_config);
             } else {
                 presentation = std::make_shared<Core::Uwp::DozenHost>();
                 presentation->Initialize(*config);
@@ -383,6 +389,13 @@ int32_t shadps4_initialize(const ShadPS4Config* config) {
     }
 }
 
+int32_t shadps4_initialize(const ShadPS4Config* config) {
+    return InitializeCore(config, false);
+}
+int32_t shadps4_initialize_offscreen(const ShadPS4Config* config) {
+    return InitializeCore(config, true);
+}
+
 int32_t shadps4_get_shader_compilation_status(ShadPS4ShaderCompilationStatus* status) {
     if (!status || status->size < sizeof(ShadPS4ShaderCompilationStatus)) {
         return -1;
@@ -393,8 +406,7 @@ int32_t shadps4_get_shader_compilation_status(ShadPS4ShaderCompilationStatus* st
 }
 
 int32_t shadps4_request_presentation_capture() {
-    if (state.load() != SHADPS4_RUNNING || stop_requested.load() ||
-        Core::Uwp::NativeGraphicsSelected())
+    if (state.load() != SHADPS4_RUNNING || stop_requested.load())
         return -1;
     return VideoCore::RequestPresentationCapture() ? 0 : 1;
 }
@@ -466,6 +478,24 @@ int32_t shadps4_run(const wchar_t* executable) {
         guest_started.store(true);
         guest_threads_stopped.store(false);
         try {
+            constexpr uint64_t requested_limit = 4996ULL * 1024 * 1024;
+            const auto current_limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            const auto expected_limit =
+                winrt::Windows::System::MemoryManager::ExpectedAppMemoryUsageLimit();
+            if (current_limit < requested_limit) {
+                try {
+                    const auto accepted =
+                        winrt::Windows::System::MemoryManager::TrySetAppMemoryUsageLimit(requested_limit);
+                    LOG_INFO(Core, "Host memory request: {} MiB, accepted={}", 4996, accepted);
+                } catch (const winrt::hresult_error& error) {
+                    LOG_INFO(Core, "Host memory request unavailable: {}",
+                             winrt::to_string(error.message()));
+                }
+            }
+            const auto report = winrt::Windows::System::MemoryManager::GetProcessMemoryReport();
+            LOG_INFO(Core, "Host working set: private {} MiB, total {} MiB; expected limit {} MiB",
+                     report.PrivateWorkingSetUsage() / (1024 * 1024),
+                     report.TotalWorkingSetUsage() / (1024 * 1024), expected_limit / (1024 * 1024));
             const auto usage = winrt::Windows::System::MemoryManager::AppMemoryUsage();
             const auto limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
             LOG_INFO(Core, "Host app memory: usage {} MiB, limit {} MiB", usage / (1024 * 1024),

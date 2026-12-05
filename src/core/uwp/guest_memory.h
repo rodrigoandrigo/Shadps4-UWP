@@ -23,6 +23,16 @@ int uwp_memory_copy(void* destination, const void* source, uint64_t size);
 int uwp_memory_discard(uint64_t physical, uint64_t size);
 uint64_t uwp_memory_reclaim(uint64_t bytes, int urgent);
 void uwp_memory_report(void);
+typedef struct UwpMemoryQuery {
+    uint64_t physical_offset;
+    uint32_t protection;
+    uint32_t aliases;
+    uint32_t leases;
+    uint32_t resident;
+    uint32_t shared;
+    uint32_t pageable;
+} UwpMemoryQuery;
+int uwp_memory_query(uintptr_t address, UwpMemoryQuery* query);
 int uwp_memory_swap_usage(uint64_t* used, uint64_t* total);
 #ifdef __cplusplus
 }
