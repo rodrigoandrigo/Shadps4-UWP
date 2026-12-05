@@ -56,7 +56,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
     }
     if (mode == 0) {
         uint output = i * (indexed != 0 ? 28 : 24);
-        bool active = !has_count || i < Count.Load(count_offset);
+        bool active = !has_count || i + input_count < Count.Load(count_offset);
         uint4 value = active ? Input.Load4(input_offset + i * stride) : uint4(0,0,0,0);
         uint instance = indexed != 0 && active ? Input.Load(input_offset + i * stride + 16) : value.w;
         Arguments.Store2(output, uint2(indexed != 0 ? value.w : value.z, instance));
@@ -153,8 +153,17 @@ void GpuCommands::Transition(ID3D12GraphicsCommandList* list, D3D12Resource& res
     list->ResourceBarrier(1, &barrier);
     state = next;
 }
+void GpuCommands::ResetDecayableBufferStatesAfterSubmit() noexcept {
+    argument_state = D3D12_RESOURCE_STATE_COMMON;
+    index_state = D3D12_RESOURCE_STATE_COMMON;
+    geometry_state = D3D12_RESOURCE_STATE_COMMON;
+    geometry_counter_state = D3D12_RESOURCE_STATE_COMMON;
+    geometry_argument_state = D3D12_RESOURCE_STATE_COMMON;
+    stencil_values_state = D3D12_RESOURCE_STATE_COMMON;
+    count_snapshot_state = D3D12_RESOURCE_STATE_COMMON;
+}
 void GpuCommands::Prepare(u32 commands, u32 elements) {
-    if (commands > 4096 || elements > 4 * 1024 * 1024)
+    if (commands > IndirectBatchPolicy::MaxCommands || elements > 4 * 1024 * 1024)
         throw std::runtime_error("D3D12 GPU command expansion exceeds budget");
     const auto resize = [&](D3D12Resource& resource, u64& capacity, u64 size,
                             D3D12_RESOURCE_STATES& state) {
@@ -172,32 +181,63 @@ void GpuCommands::Prepare(u32 commands, u32 elements) {
     resize(arguments, argument_capacity, u64(commands) * 28, argument_state);
     resize(indices, index_capacity, u64(elements) * 4, index_state);
 }
-void GpuCommands::Bind(ID3D12GraphicsCommandList* list, const std::array<u32, 12>& constants,
-                       const ResourceCache::View& input, const ResourceCache::View& count) {
+void GpuCommands::Bind(ID3D12GraphicsCommandList *list, const std::array<u32, 12> &constants,
+                       const ResourceCache::View &input, const ResourceCache::View &count,
+                       bool count_is_snapshot) {
     Transition(list, arguments, argument_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Transition(list, indices, index_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (count_is_snapshot)
+        Transition(list, count_snapshot, count_snapshot_state,
+                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(pipeline.Get());
     list->SetComputeRoot32BitConstants(0, constants.size(), constants.data(), 0);
     list->SetComputeRootUnorderedAccessView(1, input.buffer
                                                    ? input.buffer->native->GetGPUVirtualAddress()
                                                    : arguments->GetGPUVirtualAddress());
-    list->SetComputeRootUnorderedAccessView(2, count.buffer
-                                                   ? count.buffer->native->GetGPUVirtualAddress()
-                                                   : arguments->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(
+        2, count_is_snapshot ? count_snapshot->GetGPUVirtualAddress()
+           : count.buffer    ? count.buffer->native->GetGPUVirtualAddress()
+                             : arguments->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(3, arguments->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(4, indices->GetGPUVirtualAddress());
     const auto groups = (constants[1] + 63) / 64;
     list->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
 }
-void GpuCommands::RecordArguments(ID3D12GraphicsCommandList* list, const Arguments& description,
-                                  const ResourceCache::View& input,
-                                  const ResourceCache::View& count) {
+void GpuCommands::RecordArguments(ID3D12GraphicsCommandList *list, const Arguments &description,
+                                  const ResourceCache::View &input,
+                                  const ResourceCache::View &count, u32 first_command,
+                                  u32 command_count, bool count_is_snapshot) {
+    if (first_command > description.count || command_count > description.count - first_command ||
+        command_count > IndirectBatchPolicy::MaxCommands)
+        throw std::runtime_error("Invalid D3D12 indirect draw batch");
+    const u64 input_offset = input.offset + u64(first_command) * description.stride;
+    if (input_offset > UINT32_MAX)
+        throw std::runtime_error("D3D12 indirect draw input offset exceeds shader range");
     Bind(list,
-         {0, description.count, u32(input.offset), u32(count.offset), description.stride,
-          u32(description.indexed), u32(bool(description.count_address)), 0, 0, 0, 0, 0},
-         input, count);
+         {0, command_count, u32(input_offset), count_is_snapshot ? 0u : u32(count.offset),
+          description.stride, u32(description.indexed), u32(bool(description.count_address)), 0, 0,
+          0, 0, first_command},
+         input, count, count_is_snapshot);
     Transition(list, arguments, argument_state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+}
+void GpuCommands::CaptureCount(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+                               u64 source_offset) {
+    if (!source || (source_offset & 3))
+        throw std::runtime_error("Invalid D3D12 indirect count source");
+    const auto description = source->GetDesc();
+    if (source_offset > description.Width || sizeof(u32) > description.Width - source_offset)
+        throw std::runtime_error("D3D12 indirect count source exceeds its resource");
+    if (!count_snapshot.Get())
+        winrt::check_hresult(allocator.CreateBuffer(
+            sizeof(u32), D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, count_snapshot));
+    count_snapshot_state = count_snapshot_state == D3D12_RESOURCE_STATE_COMMON
+                               ? D3D12_RESOURCE_STATE_COPY_DEST
+                               : count_snapshot_state;
+    Transition(list, count_snapshot, count_snapshot_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(count_snapshot.Get(), 0, source, source_offset, sizeof(u32));
+    Transition(list, count_snapshot, count_snapshot_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 void GpuCommands::RecordDispatch(ID3D12GraphicsCommandList* list,
                                  const ResourceCache::View& input) {

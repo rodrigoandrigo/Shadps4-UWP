@@ -15,7 +15,7 @@
 
 namespace D3D12 {
 class ResourceCache final : public VideoCore::GpuMemorySink {
-public:
+  public:
     void SetAsyncRecording(bool enabled) { async_recording = enabled; }
     using Read = std::function<void(VAddr, std::span<u8>)>;
     using Write = std::function<void(VAddr, std::span<const u8>)>;
@@ -89,9 +89,7 @@ public:
         u64 bytes{}, full{}, partial{};
         u64 hits{}, cpu_bytes{}, downloads{}, download_bytes{};
     };
-    const UploadStatistics& GetUploadStatistics() const {
-        return upload_statistics;
-    }
+    const UploadStatistics& GetUploadStatistics() const { return upload_statistics; }
     struct Watch {
         VAddr address;
         u64 size;
@@ -99,6 +97,15 @@ public:
     };
     void ConfigureResidency(bool enabled, std::function<void(VAddr, u64)> synchronize = {});
     std::vector<Watch> Watches() const;
+    bool HasPendingWrites(VAddr address, u64 size) const;
+    struct PresentationWrite {
+        Buffer* buffer{};
+        u64 offset{};
+        bool conflicting_write{};
+    };
+    // copy_size is the required contiguous prefix of the requested guest range.
+    // Zero asks for conflict detection only.
+    PresentationWrite FindPresentationWrite(VAddr address, u64 size, u64 copy_size);
     bool RequestDownloads(std::span<const Range> ranges, bool all = false);
     void InvalidateCpu(std::span<const Range> ranges, bool all = false);
     bool CopyResident(VAddr address, u64 size, Buffer& destination, u64 offset,
@@ -108,6 +115,7 @@ public:
     void Upload(Buffer& buffer, ID3D12GraphicsCommandList* commands);
     void Barrier(Buffer& buffer, ID3D12GraphicsCommandList* commands, D3D12_RESOURCE_STATES state);
     void PrepareDownload(ID3D12GraphicsCommandList* commands);
+    void ResetDecayableBufferStatesAfterSubmit() noexcept;
     void CommitDownloads(bool mapping_stable = false);
     void RetireUploads(u64 fence);
     void MapMemory(VAddr address, u64 size) override;
@@ -115,7 +123,7 @@ public:
     void UnmapMemory(VAddr address, u64 size) override;
     bool InvalidateMemory(VAddr address, u64 size, bool assume_locks = false) override;
 
-private:
+  private:
     bool async_recording{}, persistent{};
     std::function<void(VAddr, u64)> synchronize;
     bool BufferOverlaps(const Buffer& buffer, VAddr address, u64 size) const;

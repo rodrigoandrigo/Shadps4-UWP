@@ -72,7 +72,7 @@ struct PackedMaskTarget {
 // D3D12 requires IndependentBlendEnable=FALSE for logic ops, so F13 can express
 // per-attachment color outcomes only when each target projects to one shared
 // packed write mask. This models exactly the channel-to-uint4 mapping used by
-// ShaderCache::CompileLogicOp; it does not emulate a differing mask in a shader.
+// ShaderCache::CompilePackedColorOutput; it does not emulate a differing mask in a shader.
 [[nodiscard]] constexpr bool SharedPackedWriteMask(std::span<const PackedMaskTarget> targets,
                                                    std::uint8_t& result) noexcept {
     bool found{};

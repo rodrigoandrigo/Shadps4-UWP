@@ -205,7 +205,7 @@ inline std::optional<ColorClearValue> DecodeColorClear(const AmdGpu::ColorBuffer
         return std::nullopt;
     if ((bits == 32 && number != 0 && number != 2 && number != 3 && number != 4 && number != 5 &&
          number != 7) ||
-        (bits == 8 && number == 7) || (number == 9 && format != 10))
+        (bits == 8 && number == 7) || (number == 9 && format != 1 && format != 3 && format != 10))
         return std::nullopt;
 
     ColorClearValue clear;

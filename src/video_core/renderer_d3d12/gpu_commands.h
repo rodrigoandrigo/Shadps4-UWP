@@ -5,6 +5,7 @@
 
 #include "d3d12_device_context.h"
 #include "d3d12_resource_allocator.h"
+#include "video_core/renderer_d3d12/indirect_batch_policy.h"
 #include "video_core/renderer_d3d12/resource_cache.h"
 #include "video_core/renderer_d3d12/shader_cache.h"
 
@@ -34,12 +35,17 @@ public:
         geometry_arguments.Reset();
         stencil_snapshot.Reset();
         stencil_values.Reset();
+        count_snapshot.Reset();
         stencil_capacity = 0;
         geometry_capacity = geometry_argument_capacity = 0;
         argument_capacity = index_capacity = 0;
+        count_snapshot_state = D3D12_RESOURCE_STATE_COMMON;
     }
-    void RecordArguments(ID3D12GraphicsCommandList* list, const Arguments& description,
-                         const ResourceCache::View& arguments, const ResourceCache::View& count);
+    void ResetDecayableBufferStatesAfterSubmit() noexcept;
+    void RecordArguments(ID3D12GraphicsCommandList *list, const Arguments &description,
+                         const ResourceCache::View &arguments, const ResourceCache::View &count,
+                         u32 first_command, u32 command_count, bool count_is_snapshot);
+    void CaptureCount(ID3D12GraphicsCommandList *list, ID3D12Resource *source, u64 source_offset);
     void RecordDispatch(ID3D12GraphicsCommandList* list, const ResourceCache::View& input);
     void ExecuteDispatch(ID3D12GraphicsCommandList* list, ID3D12RootSignature* compute);
     void RecordIndices(ID3D12GraphicsCommandList* list, const Expansion& description,
@@ -78,8 +84,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> geometry_primitive_draw;
     void Transition(ID3D12GraphicsCommandList* list, D3D12Resource& resource,
                     D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES next);
-    void Bind(ID3D12GraphicsCommandList* list, const std::array<u32, 12>& constants,
-              const ResourceCache::View& input, const ResourceCache::View& count);
+    void Bind(ID3D12GraphicsCommandList *list, const std::array<u32, 12> &constants,
+              const ResourceCache::View &input, const ResourceCache::View &count,
+              bool count_is_snapshot = false);
     D3D12DeviceContext* device{};
     D3D12ResourceAllocator allocator;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
@@ -87,11 +94,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_root;
     Microsoft::WRL::ComPtr<ID3D12CommandSignature> draw, indexed_draw, dispatch;
     D3D12Resource arguments, indices, geometry_vertices, geometry_counter, geometry_arguments;
-    D3D12Resource stencil_snapshot, stencil_values;
+    D3D12Resource stencil_snapshot, stencil_values, count_snapshot;
     u64 stencil_capacity{};
     D3D12_RESOURCE_DESC stencil_description{};
     D3D12_RESOURCE_STATES stencil_snapshot_state{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES stencil_values_state{D3D12_RESOURCE_STATE_COMMON};
+    D3D12_RESOURCE_STATES count_snapshot_state{D3D12_RESOURCE_STATE_COMMON};
     u64 geometry_capacity{}, geometry_argument_capacity{};
     Microsoft::WRL::ComPtr<ID3D12RootSignature> geometry_signature_root;
     D3D12_RESOURCE_STATES geometry_state{D3D12_RESOURCE_STATE_COMMON};

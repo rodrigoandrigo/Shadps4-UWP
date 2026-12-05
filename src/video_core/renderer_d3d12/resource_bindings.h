@@ -6,7 +6,7 @@
 
 namespace D3D12 {
 class ResourceBindings {
-public:
+  public:
     struct StreamOutSlot {
         VAddr address{};
         u64 size{};
@@ -21,36 +21,26 @@ public:
                 std::span<const float, 24> clip_planes, VAddr border_colors,
                 const ResourceCache::Read& read, std::span<const u8, 65536> gds,
                 std::span<const u8> shared_memory = {});
-    void PrepareImages();
-    void SnapshotAttachmentFeedback(std::span<ImageCache::Image*> attachments,
-                                    std::span<const bool> attachment_writes,
-                                    bool writes_only_first_layer,
-                                    ID3D12GraphicsCommandList* commands);
+    void PrepareImages(const ImageCache::ImageMigration& migrate = {});
+    // Returns true if an SRV was bound directly to the read-only depth attachment.
+    bool PrepareAttachmentFeedback(std::span<ImageCache::Image*> attachments,
+                                   std::span<const bool> attachment_writes,
+                                   bool writes_only_first_layer,
+                                   ImageCache::Image* depth_attachment, bool depth_writes,
+                                   ID3D12GraphicsCommandList* commands);
     const std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& FeedbackSnapshots() const {
         return feedback_snapshots;
     }
-    u64 FeedbackSnapshotBytes() const {
-        return feedback_snapshot_bytes;
-    }
-    std::span<const ResourceCache::Range> GuestRanges() const {
-        return guest_ranges;
-    }
+    u64 FeedbackSnapshotBytes() const { return feedback_snapshot_bytes; }
+    std::span<const ResourceCache::Range> GuestRanges() const { return guest_ranges; }
     std::vector<ResourceCache::Range> ImageRanges() const;
     std::vector<ResourceCache::Range> CpuRanges(VAddr border_colors,
                                                 bool written_only = false) const;
     void CommitGds(std::span<u8, 65536> gds);
-    ResourceCache::Buffer* GdsBuffer() const {
-        return gds_buffer;
-    }
-    ResourceCache::Buffer* StreamOutCounter() const {
-        return strmout_counter;
-    }
-    const std::vector<D3D12_DESCRIPTOR_RANGE>& ResourceRanges() const {
-        return resource_ranges;
-    }
-    const std::vector<D3D12_DESCRIPTOR_RANGE>& SamplerRanges() const {
-        return sampler_ranges;
-    }
+    ResourceCache::Buffer* GdsBuffer() const { return gds_buffer; }
+    ResourceCache::Buffer* StreamOutCounter() const { return strmout_counter; }
+    const std::vector<D3D12_DESCRIPTOR_RANGE>& ResourceRanges() const { return resource_ranges; }
+    const std::vector<D3D12_DESCRIPTOR_RANGE>& SamplerRanges() const { return sampler_ranges; }
     void Bind(ID3D12GraphicsCommandList* commands, bool graphics, u32 resource_slot,
               u32 sampler_slot);
     void ValidateInputRange(VAddr address, u64 size) const;
@@ -58,7 +48,7 @@ public:
                              bool allow_sampled_attachment_feedback = false) const;
     std::vector<ResourceCache::Range> AccessRanges(VAddr border_colors) const;
 
-private:
+  private:
     bool Aliases(VAddr first, u64 first_size, VAddr second, u64 second_size) const;
     struct Entry {
         CompiledShader* shader;
@@ -71,7 +61,12 @@ private:
     std::vector<Entry> entries;
     std::vector<ResourceCache::Range> guest_ranges;
     std::vector<D3D12_DESCRIPTOR_RANGE> resource_ranges, sampler_ranges;
-    std::vector<ID3D12Resource*> feedback_resource_views;
+    struct FeedbackView {
+        ID3D12Resource* resource{};
+        u32 first_layer{};
+        DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+    };
+    std::vector<FeedbackView> feedback_resource_views;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> feedback_snapshots;
     u64 feedback_snapshot_bytes{};
     D3D12DescriptorArena owned_resources, owned_samplers;

@@ -45,8 +45,9 @@ struct ShaderResourceRange {
 std::vector<ShaderResourceRange> GetShaderResourceRanges(const Shader::Info& info);
 bool LowerBufferAliases(CompiledShader& shader, Shader::IR::Program& program,
                         const ResourceCache* resources);
-bool LowerImageBufferAliases(CompiledShader& shader, Shader::IR::Program& program,
-                             const ResourceCache* resources,
+bool LowerImageBufferAliases(CompiledShader &shader, Shader::IR::Program &program,
+                             const ResourceCache *resources,
                              std::span<const ShaderResourceRange> stage_resources = {},
-                             ID3D12Device* device = nullptr);
+                             ID3D12Device *device = nullptr,
+                             bool aniso_filter_with_point_mip_supported = false);
 } // namespace D3D12

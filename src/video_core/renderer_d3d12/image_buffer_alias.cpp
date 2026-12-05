@@ -1,10 +1,5 @@
 #include "video_core/renderer_d3d12/image_buffer_alias.h"
 
-#include <algorithm>
-#include <bit>
-#include <iterator>
-#include <optional>
-#include <stdexcept>
 #include "shader_recompiler/ir/passes/buffer_format.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
@@ -12,11 +7,18 @@
 #include "video_core/renderer_d3d12/bptc.h"
 #include "video_core/renderer_d3d12/image_cache.h"
 #include "video_core/renderer_d3d12/msaa_transfer.h"
+#include "video_core/renderer_d3d12/packed_image_capabilities.h"
 #include "video_core/renderer_d3d12/resource_cache.h"
+#include "video_core/renderer_d3d12/sampler_filter_policy.h"
 #include "video_core/renderer_d3d12/shader_cache.h"
 #include "video_core/renderer_d3d12/storage_image_msaa_policy.h"
 #include "video_core/renderer_d3d12/storage_image_policy.h"
 #include "video_core/texture_cache/cpu_tiling.h"
+#include <algorithm>
+#include <bit>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
 
 namespace D3D12 {
 namespace {
@@ -25,6 +27,8 @@ namespace Optimization = Shader::Optimization;
 
 constexpr bool IsWriteOnlyTypedStoreFormat(AmdGpu::DataFormat format,
                                            AmdGpu::NumberFormat number_format) noexcept {
+    if (format == AmdGpu::DataFormat::Format10_11_11 || format == AmdGpu::DataFormat::Format5_9_9_9)
+        return number_format == AmdGpu::NumberFormat::Float;
     const bool r32_format = format == AmdGpu::DataFormat::Format32 ||
                             format == AmdGpu::DataFormat::Format32_32 ||
                             format == AmdGpu::DataFormat::Format32_32_32 ||
@@ -33,6 +37,49 @@ constexpr bool IsWriteOnlyTypedStoreFormat(AmdGpu::DataFormat format,
                           number_format == AmdGpu::NumberFormat::Sint ||
                           number_format == AmdGpu::NumberFormat::Float);
 }
+constexpr bool IsPackedRgb16Format(AmdGpu::DataFormat format,
+                                   AmdGpu::NumberFormat number_format) noexcept {
+    const bool packed_rgb16 =
+        format == AmdGpu::DataFormat::Format5_6_5 || format == AmdGpu::DataFormat::Format1_5_5_5 ||
+        format == AmdGpu::DataFormat::Format5_5_5_1 || format == AmdGpu::DataFormat::Format4_4_4_4;
+    return packed_rgb16 && number_format == AmdGpu::NumberFormat::Unorm;
+}
+bool SupportsImageViewUsage(const PackedImageCapabilities::DeviceSupport& support,
+                            D3D12_FORMAT_SUPPORT1 usage) {
+    using PackedImageCapabilities::Supports;
+    using PackedImageCapabilities::Usage;
+    const u32 requested = static_cast<u32>(usage);
+    constexpr u32 known =
+        D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D |
+        D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON |
+        D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_GATHER |
+        D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+    if (requested & ~known)
+        return false;
+    const auto needs = [requested](D3D12_FORMAT_SUPPORT1 feature) {
+        return (requested & static_cast<u32>(feature)) != 0;
+    };
+    return (!needs(D3D12_FORMAT_SUPPORT1_TEXTURE2D) || Supports(support, Usage::Texture2D)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_TEXTURE3D) || Supports(support, Usage::Texture3D)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
+            Supports(support, Usage::ShaderSample)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON) ||
+            Supports(support, Usage::ShaderSampleComparison)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_SHADER_LOAD) || Supports(support, Usage::ShaderLoad)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_SHADER_GATHER) ||
+            Supports(support, Usage::ShaderGather)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON) ||
+            Supports(support, Usage::ShaderGatherComparison)) &&
+           (!needs(D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) ||
+            Supports(support, Usage::MultisampleLoad));
+}
+constexpr bool IsRgb96ImageFormat(AmdGpu::DataFormat format,
+                                  AmdGpu::NumberFormat number_format) noexcept {
+    return format == AmdGpu::DataFormat::Format32_32_32 &&
+           (number_format == AmdGpu::NumberFormat::Uint ||
+            number_format == AmdGpu::NumberFormat::Sint ||
+            number_format == AmdGpu::NumberFormat::Float);
+}
 
 struct ImageAlias {
     VideoCore::ImageInfo info;
@@ -40,6 +87,7 @@ struct ImageAlias {
     Shader::ImageResource resource;
     u32 data, addresses;
     u32 bptc_table_start{};
+    bool linear_bc{};
 };
 
 struct FmaskFormat {
@@ -133,8 +181,14 @@ IR::U32 Address(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& coo
     const bool block_image = image.info.props.is_block;
     for (u32 level = 0; level < image.info.resources.levels; ++level) {
         const auto& layout = image.info.mips_layout[level];
-        const u32 pitch_blocks = u32(layout.pitch) >> (block_image ? 2u : 0u);
-        const u32 height_blocks = u32(layout.height) >> (block_image ? 2u : 0u);
+        const u32 pitch_blocks = block_image ? (u32(layout.pitch) + 3) / 4 : layout.pitch;
+        const u32 height_blocks = block_image ? (u32(layout.height) + 3) / 4 : layout.height;
+        if (!pitch_blocks || !height_blocks)
+            throw std::runtime_error("Invalid shared image block pitch or height");
+        const u32 element_bytes = image.info.num_bits / 8;
+        if (image.linear_bc && (layout.offset % element_bytes || layout.size % element_bytes ||
+                                u64(layout.offset) + layout.size > image.info.guest_size))
+            throw std::runtime_error("Invalid shared linear BC mip range");
         const auto selected = ir.IEqual(mip, ir.Imm32(level));
         auto inside = ir.LogicalAnd(
             ir.ILessThan(x, ir.Imm32(std::max(1u, image.info.size.width >> level)), false),
@@ -158,18 +212,21 @@ IR::U32 Address(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& coo
                       ir.Imm32(StorageImageMsaaPolicy::SampleMask(image.info.num_samples)))};
         const IR::U32 plane{
             ir.IAdd(ir.IMul(absolute_slice, ir.Imm32(image.info.num_samples)), sample_index)};
-        const u32 planes =
-            layout.size / (u64(pitch_blocks) * height_blocks * (image.info.num_bits / 8));
+        const u32 planes = layout.size / (u64(pitch_blocks) * height_blocks * element_bytes);
         valid = ir.LogicalAnd(valid, ir.LogicalOr(ir.LogicalNot(selected),
                                                   ir.ILessThan(plane, ir.Imm32(planes), false)));
         const auto bx = block_image ? IR::U32{ir.ShiftRightLogical(x, ir.Imm32(2u))} : x;
         const auto by = block_image ? IR::U32{ir.ShiftRightLogical(y, ir.Imm32(2u))} : y;
         const IR::U32 row{ir.IAdd(ir.IMul(plane, ir.Imm32(height_blocks)), by)};
-        const IR::U32 offset{
-            ir.IAdd(ir.IAdd(ir.IMul(row, ir.Imm32(pitch_blocks)), bx), ir.Imm32(first))};
+        const IR::U32 element{ir.IAdd(ir.IMul(row, ir.Imm32(pitch_blocks)), bx)};
+        const auto offset = image.linear_bc ? ir.IAdd(ir.IMul(element, ir.Imm32(element_bytes)),
+                                                      ir.Imm32(layout.offset))
+                                            : ir.IAdd(element, ir.Imm32(first));
         index = IR::U32{ir.Select(selected, offset, index)};
-        first += layout.size / (image.info.num_bits / 8);
+        first += layout.size / element_bytes;
     }
+    if (image.linear_bc)
+        return IR::U32{ir.Select(valid, index, ir.Imm32(0xffff0000u))};
     const IR::U32 safe_index{ir.Select(valid, index, ir.Imm32(0u))};
     const auto byte_offset = ir.LoadBufferU32(1, ir.Imm32(image.addresses), safe_index, {});
     return IR::U32{ir.Select(valid, byte_offset, ir.Imm32(0xffff0000u))};
@@ -262,9 +319,20 @@ void StoreFmask(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& coo
     }
 }
 
+AmdGpu::DataFormat ShaderDataFormat(const AmdGpu::Image& sharp) {
+    if (AmdGpu::DataFormat(sharp.data_format) == AmdGpu::DataFormat::Format5_5_5_1)
+        return AmdGpu::DataFormat::Format5_5_5_1;
+    return sharp.GetDataFmt();
+}
+
+constexpr bool IsNarrowSrgb(AmdGpu::DataFormat format, AmdGpu::NumberFormat number) {
+    return number == AmdGpu::NumberFormat::Srgb &&
+           (format == AmdGpu::DataFormat::Format8 || format == AmdGpu::DataFormat::Format8_8);
+}
+
 Optimization::FormatInfo Format(const ImageAlias& image) {
     const auto number = image.sharp.GetNumberFmt();
-    const auto format = image.sharp.GetDataFmt();
+    const auto format = ShaderDataFormat(image.sharp);
     const auto components = AmdGpu::NumComponents(format);
     auto swizzle = AmdGpu::IdentityMapping;
     if (components < 4)
@@ -281,12 +349,18 @@ struct PackedChannels {
     std::array<u32, 4> bits{}, shifts{};
 };
 
-std::optional<PackedChannels> PackedFormat(AmdGpu::DataFormat format) {
+std::optional<PackedChannels> PackedFormat(AmdGpu::DataFormat format, AmdGpu::NumberFormat number) {
     switch (format) {
+    case AmdGpu::DataFormat::Format2_10_10_10:
+        if (number == AmdGpu::NumberFormat::Snorm || number == AmdGpu::NumberFormat::Sint)
+            return PackedChannels{{10, 10, 10, 2}, {0, 10, 20, 30}};
+        return {};
     case AmdGpu::DataFormat::Format5_6_5:
         return PackedChannels{{5, 6, 5, 0}, {11, 5, 0, 0}};
     case AmdGpu::DataFormat::Format1_5_5_5:
         return PackedChannels{{5, 5, 5, 1}, {10, 5, 0, 15}};
+    case AmdGpu::DataFormat::Format5_5_5_1:
+        return PackedChannels{{5, 5, 5, 1}, {11, 6, 1, 0}};
     case AmdGpu::DataFormat::Format4_4_4_4:
         return PackedChannels{{4, 4, 4, 4}, {4, 8, 12, 0}};
     case AmdGpu::DataFormat::Format8_24:
@@ -324,7 +398,7 @@ IR::Value LoadTexel(IR::IREmitter& ir, const ImageAlias& image, IR::U32 address)
             ir.BitCast<IR::F32>(IR::U32{ir.BitwiseAnd(IR::U32{stencil_word}, ir.Imm32(255u))});
         return ir.CompositeConstruct(depth, stencil, ir.Imm32(0.f), ir.Imm32(1.f));
     }
-    const auto packed = PackedFormat(format.data_format);
+    const auto packed = PackedFormat(format.data_format, format.num_format);
     if (!packed && format.data_format != AmdGpu::DataFormat::Format5_9_9_9)
         return Optimization::LoadBufferFormat(ir, ir.Imm32(image.data), address, {}, format);
     const auto raw =
@@ -361,16 +435,65 @@ IR::Value LoadTexel(IR::IREmitter& ir, const ImageAlias& image, IR::U32 address)
     return ir.CompositeConstruct(channels[0], channels[1], channels[2], channels[3]);
 }
 
+IR::U32 PackRgb9e5(IR::IREmitter& ir, IR::Value value) {
+    const auto zero = ir.Imm32(0u);
+    const auto min = [&](IR::U32 a, IR::U32 b) {
+        return IR::U32{ir.Select(ir.ILessThan(a, b, false), a, b)};
+    };
+    const auto max = [&](IR::U32 a, IR::U32 b) {
+        return IR::U32{ir.Select(ir.ILessThan(a, b, false), b, a)};
+    };
+    const auto exponent = [&](IR::U32 bits) {
+        return IR::U32{ir.ShiftRightLogical(bits, ir.Imm32(23u))};
+    };
+    const auto clamp_channel = [&](u32 c) {
+        const auto bits = ir.BitCast<IR::U32>(IR::F32{ir.CompositeExtract(value, c)});
+        // Positive IEEE-754 words sort by value. Negatives and all NaNs become zero.
+        const auto exceptional = ir.ILessThan(ir.Imm32(0x7f800000u), bits, false);
+        return IR::U32{
+            ir.Select(exceptional, zero, min(bits, ir.Imm32(std::bit_cast<u32>(65408.f))))};
+    };
+    const std::array rgb{clamp_channel(0), clamp_channel(1), clamp_channel(2)};
+    const auto largest = max(max(rgb[0], rgb[1]), rgb[2]);
+    const auto e = exponent(largest);
+    const auto preliminary = IR::U32{ir.ISub(max(e, ir.Imm32(111u)), ir.Imm32(111u))};
+    const auto mantissa = [&](IR::U32 bits, IR::U32 shared_exponent) {
+        // Decode the FP32 significand and round half up using integers, independent
+        // of FP denorm mode and without a floating-point addition near a tie.
+        const auto right =
+            min(IR::U32{ir.ISub(ir.IAdd(ir.Imm32(126u), shared_exponent), exponent(bits))},
+                ir.Imm32(25u));
+        const auto significand =
+            ir.BitwiseOr(ir.BitwiseAnd(bits, ir.Imm32(0x7fffffu)), ir.Imm32(0x800000u));
+        const auto half = ir.ShiftLeftLogical(ir.Imm32(1u), ir.ISub(right, ir.Imm32(1u)));
+        return IR::U32{ir.ShiftRightLogical(ir.IAdd(significand, half), right)};
+    };
+    const auto carry = IR::U32{
+        ir.Select(ir.IEqual(mantissa(largest, preliminary), ir.Imm32(512u)), ir.Imm32(1u), zero)};
+    const auto shared_exponent = IR::U32{ir.IAdd(preliminary, carry)};
+    auto packed = IR::U32{ir.ShiftLeftLogical(shared_exponent, ir.Imm32(27u))};
+    for (u32 c = 0; c < rgb.size(); ++c)
+        packed = IR::U32{ir.BitwiseOr(
+            packed, ir.ShiftLeftLogical(mantissa(rgb[c], shared_exponent), ir.Imm32(c * 9)))};
+    return packed;
+}
+
 void StoreTexel(IR::IREmitter& ir, const ImageAlias& image, IR::U32 address, IR::Value value) {
-    const auto data_format = image.sharp.GetDataFmt();
+    const auto data_format = ShaderDataFormat(image.sharp);
+    if (data_format == AmdGpu::DataFormat::Format5_9_9_9) {
+        if (image.sharp.GetNumberFmt() != AmdGpu::NumberFormat::Float)
+            throw std::runtime_error("D3D12 RGB9E5 storage requires unsigned floating point");
+        ir.StoreBufferU32(1, ir.Imm32(image.data), address, PackRgb9e5(ir, value), {});
+        return;
+    }
     if (data_format == AmdGpu::DataFormat::Format8_24 ||
         data_format == AmdGpu::DataFormat::Format24_8 ||
         data_format == AmdGpu::DataFormat::FormatX24_8_32 ||
-        data_format == AmdGpu::DataFormat::Format5_9_9_9 ||
         data_format == AmdGpu::DataFormat::FormatGB_GR ||
         data_format == AmdGpu::DataFormat::FormatBG_RG)
         throw std::runtime_error("Guest data format does not support typed image stores");
-    const auto packed = PackedFormat(data_format);
+    const auto number = image.sharp.GetNumberFmt();
+    const auto packed = PackedFormat(data_format, number);
     if (!packed) {
         auto format = Format(image);
         format.swizzle = AmdGpu::IdentityMapping;
@@ -383,9 +506,18 @@ void StoreTexel(IR::IREmitter& ir, const ImageAlias& image, IR::U32 address, IR:
             continue;
         const auto channel = IR::F32{ir.CompositeExtract(value, c)};
         IR::U32 integer;
-        const auto number = image.sharp.GetNumberFmt();
         if (AmdGpu::IsInteger(number)) {
             integer = ir.BitCast<IR::U32>(channel);
+            if (data_format == AmdGpu::DataFormat::Format2_10_10_10 &&
+                number == AmdGpu::NumberFormat::Sint) {
+                const auto sign = 1u << (packed->bits[c] - 1);
+                const auto low = ir.Imm32(0u - sign);
+                const auto high = ir.Imm32(sign - 1);
+                const auto clamped_low =
+                    IR::U32{ir.Select(ir.ILessThan(integer, low, true), low, integer)};
+                integer =
+                    IR::U32{ir.Select(ir.ILessThan(high, clamped_low, true), high, clamped_low)};
+            }
         } else if (number == AmdGpu::NumberFormat::Snorm) {
             const auto clamped =
                 IR::F32{ir.FPMin(ir.FPMax(channel, ir.Imm32(-1.f)), ir.Imm32(1.f))};
@@ -400,7 +532,10 @@ void StoreTexel(IR::IREmitter& ir, const ImageAlias& image, IR::U32 address, IR:
         integer = IR::U32{ir.BitwiseAnd(integer, ir.Imm32((1u << packed->bits[c]) - 1))};
         raw = IR::U32{ir.BitwiseOr(raw, ir.ShiftLeftLogical(integer, ir.Imm32(packed->shifts[c])))};
     }
-    ir.StoreBufferU16(ir.Imm32(image.data), address, ir.UConvert(16, raw), {});
+    if (image.info.num_bits == 16)
+        ir.StoreBufferU16(ir.Imm32(image.data), address, ir.UConvert(16, raw), {});
+    else
+        ir.StoreBufferU32(1, ir.Imm32(image.data), address, raw, {});
 }
 
 IR::Value Dimensions(IR::IREmitter& ir, const ImageAlias& image, const IR::Inst& inst) {
@@ -470,16 +605,11 @@ IR::Value Atomic(IR::IREmitter& ir, IR::Inst& inst, IR::Value handle, IR::U32 ad
     }
 }
 
-IR::U32 BlendChannel(IR::IREmitter& ir, const IR::U32& a, const IR::U32& b, const IR::U32& weight,
-                     u32 den, bool is_signed) {
-    const auto value = IR::U32{ir.IAdd(ir.IMul(a, ir.Imm32(den)), ir.IMul(weight, ir.ISub(b, a)))};
-    const auto bias = ir.Imm32(den / 2);
-    if (!is_signed)
-        return IR::U32{ir.IDiv(ir.IAdd(value, bias), ir.Imm32(den))};
-    const auto negative = ir.ILessThan(value, ir.Imm32(0u), true);
-    const auto rounded = IR::U32{
-        ir.Select(negative, IR::Value{ir.ISub(value, bias)}, IR::Value{ir.IAdd(value, bias)})};
-    return IR::U32{ir.IDiv(rounded, ir.Imm32(den), true)};
+IR::U32 BlendChannel(IR::IREmitter& ir, const IR::U32& a, const IR::U32& b, u32 weight,
+                     u32 denominator) {
+    const auto sum =
+        ir.IAdd(ir.IMul(a, ir.Imm32(denominator - weight)), ir.IMul(b, ir.Imm32(weight)));
+    return IR::U32{ir.IDiv(ir.IAdd(sum, ir.Imm32(denominator / 2)), ir.Imm32(denominator))};
 }
 
 IR::U32 Sign8(IR::IREmitter& ir, const IR::U32& value) {
@@ -488,9 +618,10 @@ IR::U32 Sign8(IR::IREmitter& ir, const IR::U32& value) {
 }
 
 IR::U32 ExpandBits(IR::IREmitter& ir, const IR::U32& value, u32 bits) {
-    return IR::U32{ir.BitwiseAnd(ir.BitwiseOr(ir.ShiftLeftLogical(value, ir.Imm32(8u - bits)),
-                                              ir.ShiftRightLogical(value, ir.Imm32(bits - 3u))),
-                                 ir.Imm32(0xffu))};
+    return IR::U32{
+        ir.BitwiseAnd(ir.BitwiseOr(ir.ShiftLeftLogical(value, ir.Imm32(8u - bits)),
+                                   ir.ShiftRightLogical(value, ir.Imm32(2u * bits - 8u))),
+                      ir.Imm32(0xffu))};
 }
 
 std::array<IR::U32, 3> Rgb565Channels(IR::IREmitter& ir, const IR::U32& color) {
@@ -510,10 +641,10 @@ IR::U32 Bc1Color(IR::IREmitter& ir, const IR::U32& color_word, const IR::U32& in
     const auto bs = Rgb565Channels(ir, IR::U32{ir.ShiftRightLogical(color_word, ir.Imm32(16u))});
     std::array<IR::U32, 3> mixed{};
     for (u32 channel = 0; channel < 3; ++channel) {
-        const auto third =
-            BlendChannel(ir, as[channel], bs[channel], IR::U32{ir.Imm32(1u)}, 3, false);
-        const auto second =
-            BlendChannel(ir, as[channel], bs[channel], IR::U32{ir.Imm32(2u)}, 3, false);
+        const auto two_thirds = BlendChannel(ir, as[channel], bs[channel], 1, 3);
+        const auto half = BlendChannel(ir, as[channel], bs[channel], 1, 2);
+        const auto third = IR::U32{ir.Select(color3, half, two_thirds)};
+        const auto second = BlendChannel(ir, as[channel], bs[channel], 2, 3);
         const auto dark = IR::U32{ir.Select(color3, IR::U32{ir.Imm32(0u)}, second)};
         mixed[channel] =
             IR::U32{ir.Select(ir.IEqual(index, ir.Imm32(0u)), as[channel],
@@ -525,7 +656,7 @@ IR::U32 Bc1Color(IR::IREmitter& ir, const IR::U32& color_word, const IR::U32& in
                                             ir.ShiftLeftLogical(mixed[2], ir.Imm32(16u))))};
 }
 
-IR::U32 AlphaMachinery(IR::IREmitter& ir, const IR::U32& first_word, const IR::U32& second_word,
+IR::F32 DecodeBcScalar(IR::IREmitter& ir, const IR::U32& first_word, const IR::U32& second_word,
                        const IR::U32& index, bool is_signed) {
     const auto a0raw = IR::U32{ir.BitwiseAnd(first_word, ir.Imm32(0xffu))};
     const auto a1raw =
@@ -543,18 +674,27 @@ IR::U32 AlphaMachinery(IR::IREmitter& ir, const IR::U32& first_word, const IR::U
                                              ir.ShiftLeftLogical(second_word, ir.Imm32(1u))),
                                 ir.Imm32(7u)),
                   ir.BitwiseAnd(ir.ShiftRightLogical(word, span), ir.Imm32(7u)))};
-    const auto weight = IR::U32{ir.ISub(selection, IR::U32{ir.Imm32(1u)})};
-    const auto eight = BlendChannel(ir, a0, a1, weight, 7, is_signed);
-    const auto six = BlendChannel(ir, a0, a1, weight, 5, is_signed);
-    const auto ring = IR::U32{ir.Imm32(is_signed ? 127u : 255u)};
-    const auto six_value = IR::U32{ir.Select(
-        ir.IEqual(selection, ir.Imm32(6u)), IR::U32{ir.Imm32(is_signed ? 0xffffff81u : 0u)},
-        ir.Select(ir.IEqual(selection, ir.Imm32(7u)), ring, six))};
-    const auto value = IR::U32{
-        ir.Select(ir.IEqual(selection, ir.Imm32(0u)), a0,
-                  ir.Select(ir.IEqual(selection, ir.Imm32(1u)), a1,
-                            IR::U32{ir.Select(extended, IR::Value{eight}, IR::Value{six_value})}))};
-    return is_signed ? IR::U32{ir.BitwiseAnd(value, ir.Imm32(0xffu))} : value;
+    const auto normalize = [&](const IR::U32& endpoint) -> IR::F32 {
+        if (!is_signed)
+            return IR::F32{ir.FPMul(ir.ConvertUToF(32, 32, endpoint), ir.Imm32(1.f / 255.f))};
+        // -128 and -127 both represent -1. Normalize before interpolating.
+        return IR::F32{ir.FPMax(ir.FPMul(ir.ConvertSToF(32, 32, endpoint), ir.Imm32(1.f / 127.f)),
+                                ir.Imm32(-1.f))};
+    };
+    const auto first = normalize(a0);
+    const auto second = normalize(a1);
+    const auto weight =
+        IR::F32{ir.ConvertUToF(32, 32, ir.ISub(ir.UMax(selection, ir.Imm32(1u)), ir.Imm32(1u)))};
+    const auto blend = [&](float denominator) -> IR::F32 {
+        const auto t = ir.FPMul(weight, ir.Imm32(1.f / denominator));
+        return IR::F32{ir.FPAdd(first, ir.FPMul(t, ir.FPSub(second, first)))};
+    };
+    const auto short_palette = IR::F32{
+        ir.Select(ir.IEqual(selection, ir.Imm32(6u)), ir.Imm32(is_signed ? -1.f : 0.f),
+                  ir.Select(ir.IEqual(selection, ir.Imm32(7u)), ir.Imm32(1.f), blend(5.f)))};
+    return IR::F32{ir.Select(ir.IEqual(selection, ir.Imm32(0u)), first,
+                             ir.Select(ir.IEqual(selection, ir.Imm32(1u)), second,
+                                       ir.Select(extended, blend(7.f), short_palette)))};
 }
 
 IR::Value DecodeBcnTexel(IR::IREmitter& ir, AmdGpu::DataFormat data_format,
@@ -563,7 +703,11 @@ IR::Value DecodeBcnTexel(IR::IREmitter& ir, AmdGpu::DataFormat data_format,
     const auto index =
         IR::U32{ir.IAdd(ir.BitwiseAnd(x, ir.Imm32(3u)),
                         ir.ShiftLeftLogical(ir.BitwiseAnd(y, ir.Imm32(3u)), ir.Imm32(2u)))};
-    const auto unpack = [&](const IR::U32& packed) { return ir.Unpack4x8(num_format, packed); };
+    // BC color palettes hold normalized encoded RGB. The caller applies the sRGB
+    // transfer function before filtering, separately from the linear alpha.
+    const auto unpack = [&](const IR::U32& packed) {
+        return ir.Unpack4x8(AmdGpu::NumberFormat::Unorm, packed);
+    };
     const auto texel_2 = [&](const IR::U32& word) {
         return IR::U32{ir.BitwiseAnd(
             ir.ShiftRightLogical(word, ir.ShiftLeftLogical(index, ir.Imm32(1u))), ir.Imm32(3u))};
@@ -598,19 +742,23 @@ IR::Value DecodeBcnTexel(IR::IREmitter& ir, AmdGpu::DataFormat data_format,
     case AmdGpu::DataFormat::FormatBc3: {
         const IR::U32 w2{ir.CompositeExtract(words, 2)};
         const IR::U32 w3{ir.CompositeExtract(words, 3)};
-        const auto alpha = AlphaMachinery(ir, w0, w1, index, false);
-        return unpack(IR::U32{ir.BitwiseOr(Bc1Color(ir, w2, texel_2(w3), IR::U1{ir.Imm1(false)}),
-                                           ir.ShiftLeftLogical(alpha, ir.Imm32(24u)))});
+        const auto alpha = DecodeBcScalar(ir, w0, w1, index, false);
+        const auto rgb = unpack(Bc1Color(ir, w2, texel_2(w3), IR::U1{ir.Imm1(false)}));
+        return ir.CompositeConstruct(ir.CompositeExtract(rgb, 0), ir.CompositeExtract(rgb, 1),
+                                     ir.CompositeExtract(rgb, 2), alpha);
     }
-    case AmdGpu::DataFormat::FormatBc4:
-        return unpack(AlphaMachinery(ir, w0, w1, index, num_format == AmdGpu::NumberFormat::Snorm));
+    case AmdGpu::DataFormat::FormatBc4: {
+        const auto red =
+            DecodeBcScalar(ir, w0, w1, index, num_format == AmdGpu::NumberFormat::Snorm);
+        return ir.CompositeConstruct(red, ir.Imm32(0.f), ir.Imm32(0.f), ir.Imm32(1.f));
+    }
     case AmdGpu::DataFormat::FormatBc5: {
         const IR::U32 w2{ir.CompositeExtract(words, 2)};
         const IR::U32 w3{ir.CompositeExtract(words, 3)};
         const bool is_signed = num_format == AmdGpu::NumberFormat::Snorm;
-        const auto red = AlphaMachinery(ir, w0, w1, index, is_signed);
-        const auto green = AlphaMachinery(ir, w2, w3, index, is_signed);
-        return unpack(IR::U32{ir.BitwiseOr(red, ir.ShiftLeftLogical(green, ir.Imm32(8u)))});
+        const auto red = DecodeBcScalar(ir, w0, w1, index, is_signed);
+        const auto green = DecodeBcScalar(ir, w2, w3, index, is_signed);
+        return ir.CompositeConstruct(red, green, ir.Imm32(0.f), ir.Imm32(1.f));
     }
     default:
         throw std::runtime_error("Unsupported compressed shared image data format");
@@ -634,6 +782,14 @@ IR::Value DecodeCompressed(IR::IREmitter& ir, const ImageAlias& image, const IR:
                    : decoder.Bc6(format.num_format == AmdGpu::NumberFormat::Snorm);
     }
     return DecodeBcnTexel(ir, format.data_format, format.num_format, words, x, y);
+}
+
+IR::Value DecodeSrgbTexel(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& value) {
+    const auto linear = IR::ApplyForceDegamma(ir, value);
+    if (!image.info.props.is_block)
+        return linear;
+    return ir.CompositeConstruct(ir.CompositeExtract(linear, 0), ir.CompositeExtract(linear, 1),
+                                 ir.CompositeExtract(linear, 2), ir.CompositeExtract(value, 3));
 }
 
 bool IsSampledInstruction(IR::Opcode opcode) {
@@ -1106,7 +1262,7 @@ IR::Value Sample(IR::IREmitter& ir, IR::Inst& inst, const ImageAlias& image, u32
                 value = DecodeCompressed(ir, image, words, tx, ty);
             }
             if (image.sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb)
-                value = IR::ApplyForceDegamma(ir, value);
+                value = DecodeSrgbTexel(ir, image, value);
             return {valid_tap, value};
         };
 
@@ -1279,7 +1435,7 @@ bool LowerIndexFetch(CompiledShader& shader, IR::Program& program, const IndexFe
 }
 VideoCore::ImageInfo ShaderImageLayout(const AmdGpu::Image& sharp,
                                        const Shader::ImageResource& resource) {
-    const auto format = sharp.GetDataFmt();
+    const auto format = ShaderDataFormat(sharp);
     if (AmdGpu::IsFmask(format)) {
         const auto type = sharp.GetType();
         if (sharp.compression_en || resource.is_feedback || sharp.base_level || sharp.last_level ||
@@ -1300,10 +1456,22 @@ VideoCore::ImageInfo ShaderImageLayout(const AmdGpu::Image& sharp,
         storage.num_format = u64(AmdGpu::NumberFormat::Unorm);
         return VideoCore::ImageInfo{storage, false};
     }
-    if (PackedFormat(format) && format != AmdGpu::DataFormat::Format8_24 &&
-        format != AmdGpu::DataFormat::Format24_8 &&
-        sharp.GetNumberFmt() != AmdGpu::NumberFormat::Unorm) {
-        const auto number = sharp.GetNumberFmt();
+    const auto number = sharp.GetNumberFmt();
+    const bool packed_32_signed =
+        format == AmdGpu::DataFormat::Format2_10_10_10 && PackedFormat(format, number).has_value();
+    const bool packed_5551 = format == AmdGpu::DataFormat::Format5_5_5_1;
+    if (packed_5551 && number != AmdGpu::NumberFormat::Unorm)
+        throw std::runtime_error("D3D12 R5G5B5A1 guest views require UNORM");
+    if (packed_32_signed || IsNarrowSrgb(format, number) || packed_5551) {
+        auto storage = sharp;
+        if (packed_5551)
+            storage.data_format = u64(AmdGpu::DataFormat::Format16);
+        storage.num_format =
+            u64(packed_32_signed ? AmdGpu::NumberFormat::Uint : AmdGpu::NumberFormat::Unorm);
+        return VideoCore::ImageInfo{storage, resource};
+    }
+    if (PackedFormat(format, number) && format != AmdGpu::DataFormat::Format8_24 &&
+        format != AmdGpu::DataFormat::Format24_8 && number != AmdGpu::NumberFormat::Unorm) {
         if (number != AmdGpu::NumberFormat::Snorm && number != AmdGpu::NumberFormat::Uint &&
             number != AmdGpu::NumberFormat::Sint && number != AmdGpu::NumberFormat::Srgb)
             throw std::runtime_error("Unsupported packed image number format");
@@ -1315,7 +1483,6 @@ VideoCore::ImageInfo ShaderImageLayout(const AmdGpu::Image& sharp,
     if (format != AmdGpu::DataFormat::Format8_24 && format != AmdGpu::DataFormat::Format24_8 &&
         format != AmdGpu::DataFormat::FormatX24_8_32)
         return VideoCore::ImageInfo{sharp, resource};
-    const auto number = sharp.GetNumberFmt();
     if ((format != AmdGpu::DataFormat::FormatX24_8_32 && number != AmdGpu::NumberFormat::Unorm &&
          number != AmdGpu::NumberFormat::Uint && number != AmdGpu::NumberFormat::Snorm &&
          number != AmdGpu::NumberFormat::Sint) ||
@@ -1352,7 +1519,7 @@ std::vector<ShaderResourceRange> GetShaderResourceRanges(const Shader::Info& inf
 bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
                              const ResourceCache* resources,
                              std::span<const ShaderResourceRange> stage_resources,
-                             ID3D12Device* device) {
+                             ID3D12Device* device, bool aniso_filter_with_point_mip_supported) {
     auto& info = shader.info;
     const auto overlaps = [&](VAddr first, u64 size, VAddr second, u64 second_size) {
         return resources ? resources->Aliases(first, size, second, second_size)
@@ -1379,23 +1546,45 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             }
         }
     }
+    std::optional<bool> unaligned_bc_supported;
     const auto supports_view = [&](u32 index, D3D12_FORMAT_SUPPORT1 usage,
                                    bool allow_write_only_typed_store = false) {
         if (!device)
             return !allow_write_only_typed_store;
         const auto& resource = info.images[index];
         const auto sharp = resource.GetSharp(info);
+        const auto& layout = layouts[index];
+        if (layout.props.is_block && ((layout.size.width | layout.size.height) & 3u)) {
+            if (!unaligned_bc_supported.has_value()) {
+                D3D12_FEATURE_DATA_D3D12_OPTIONS8 options{};
+                unaligned_bc_supported =
+                    SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, &options,
+                                                          sizeof(options))) &&
+                    options.UnalignedBlockTexturesSupported;
+            }
+            if (!*unaligned_bc_supported)
+                return false; // Keep guest dimensions, and decode blocks through the raw view.
+        }
         DXGI_FORMAT format{};
+        MsaaFormat msaa_format{};
+        bool sample_count_supported = layouts[index].num_samples == 1;
         try {
-            format = ConvertFormat(layouts[index].pixel_format);
+            format = ConvertImageFormat(layouts[index].pixel_format);
             if (layouts[index].num_samples > 1) {
-                GetMsaaFormat(format, layouts[index].props.is_depth);
-                D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{format,
-                                                                      layouts[index].num_samples};
-                if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
-                                                       &quality, sizeof(quality))) ||
-                    !quality.NumQualityLevels)
-                    return false;
+                msaa_format = GetMsaaFormat(format, layouts[index].props.is_depth);
+                if (!layouts[index].props.is_depth) {
+                    if (!SupportsColorMsaaTransfer(device, format, msaa_format.transfer,
+                                                   layouts[index].num_samples))
+                        return false;
+                } else {
+                    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{
+                        format, layouts[index].num_samples};
+                    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                           &quality, sizeof(quality))) ||
+                        !quality.NumQualityLevels)
+                        return false;
+                }
+                sample_count_supported = true;
             }
         } catch (const std::runtime_error&) {
             return false;
@@ -1410,9 +1599,64 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
         if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
                                                sizeof(support))))
             return false;
-        if ((support.Support1 & usage) != usage)
+        const PackedImageCapabilities::DeviceSupport capabilities{
+            .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+            .texture_3d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) != 0,
+            .shader_sample = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0,
+            .shader_sample_comparison =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON) != 0,
+            .shader_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+            .shader_gather = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_GATHER) != 0,
+            .shader_gather_comparison =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON) != 0,
+            .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+            .blendable = (support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0,
+            .typed_uav_view =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0,
+            .typed_uav_load = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0,
+            .typed_uav_store = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0,
+            .multisample_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+            .multisample_render_target =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+            .multisample_resolve =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) != 0,
+            .sample_count_supported = sample_count_supported,
+        };
+        if (!SupportsImageViewUsage(capabilities, usage))
             return false;
+        if (layouts[index].num_samples > 1 &&
+            IsPackedRgb16Format(sharp.GetDataFmt(), sharp.GetNumberFmt())) {
+            if (!PackedImageCapabilities::Supports(
+                    capabilities, PackedImageCapabilities::Usage::MultisampleRenderTarget))
+                return false;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{msaa_format.transfer};
+            if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support,
+                                                   sizeof(transfer_support))))
+                return false;
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{
+                msaa_format.transfer, layouts[index].num_samples};
+            if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                   &transfer_quality, sizeof(transfer_quality))) ||
+                !transfer_quality.NumQualityLevels)
+                return false;
+            const PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load = capabilities.multisample_load,
+                .sample_count_supported =
+                    sample_count_supported && transfer_quality.NumQualityLevels != 0,
+            };
+            if (!PackedImageCapabilities::Supports(
+                    transfer_capabilities, PackedImageCapabilities::Usage::MultisampleTransfer))
+                return false;
+        }
         if (resource.is_written || resource.is_feedback || resource.is_atomic) {
+            if (IsPackedRgb16Format(sharp.GetDataFmt(), sharp.GetNumberFmt()) &&
+                !PackedImageCapabilities::Supports(capabilities,
+                                                   PackedImageCapabilities::Usage::TypedUav))
+                return false;
             const bool typed_view =
                 (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0;
             const bool typed_load = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
@@ -1439,7 +1683,7 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
     const u32 original_buffers = info.buffers.size();
     for (u32 i = 0; i < info.images.size(); ++i) {
         const auto sharp = info.images[i].GetSharp(info);
-        const auto format = sharp.GetDataFmt();
+        const auto format = ShaderDataFormat(sharp);
         const auto number_format = sharp.GetNumberFmt();
         const auto type = sharp.GetViewType(info.images[i].is_array);
         const bool storage =
@@ -1454,6 +1698,10 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             .feedback = info.images[i].is_feedback,
             .atomic = info.images[i].is_atomic || image_operations[i].atomic,
         };
+        const bool rgb96 = IsRgb96ImageFormat(format, number_format);
+        if (rgb96 && (operations.store || operations.atomic))
+            throw std::runtime_error(
+                "Vulkan RGB96 format capabilities do not advertise image stores or atomics");
         const bool typed_store_format_supported =
             IsWriteOnlyTypedStoreFormat(format, number_format);
         const bool write_only_typed_store =
@@ -1464,19 +1712,26 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             StorageImagePolicy::RequiresSharedR16StoreFallback(
                 format == AmdGpu::DataFormat::Format16, typed_store_format_supported,
                 info.images[i].is_depth, layouts[i].num_samples == 1, operations);
+        const bool portable_rgb9e5 =
+            storage && format == AmdGpu::DataFormat::Format5_9_9_9 &&
+            (!device || info.images[i].is_depth || number_format != AmdGpu::NumberFormat::Float);
+        // Expanded RGBA32 UAV writes cannot preserve the guest's packed A2 encoding.
+        const bool packed_2_10_storage = format == AmdGpu::DataFormat::Format2_10_10_10 &&
+                                         (storage || image_operations[i].store);
         selected[i] =
             AmdGpu::IsFmask(format) || (multisampled && (storage || sharp.NumSamples() == 1)) ||
             (storage && type == AmdGpu::ImageType::Cube) || info.images[i].is_atomic ||
-            image_operations[i].atomic || force_shared_r16_store_fallback ||
+            image_operations[i].atomic || (rgb96 && storage) || packed_2_10_storage ||
+            force_shared_r16_store_fallback || portable_rgb9e5 ||
             !supports_view(i, dimension, write_only_typed_store) ||
             format == AmdGpu::DataFormat::FormatGB_GR ||
             format == AmdGpu::DataFormat::FormatBG_RG || format == AmdGpu::DataFormat::Format8_24 ||
             format == AmdGpu::DataFormat::Format24_8 ||
             format == AmdGpu::DataFormat::FormatX24_8_32 ||
-            (PackedFormat(format).has_value() &&
-             info.images[i].GetSharp(info).GetNumberFmt() != AmdGpu::NumberFormat::Unorm) ||
+            (PackedFormat(format, number_format).has_value() &&
+             number_format != AmdGpu::NumberFormat::Unorm) ||
             (info.images[i].is_written &&
-             (PackedFormat(format).has_value() || format == AmdGpu::DataFormat::Format5_9_9_9 ||
+             (PackedFormat(format, number_format).has_value() ||
               (resources &&
                resources->HasRepeatedBacking(layouts[i].guest_address, layouts[i].guest_size))));
         for (const auto& buffer : info.buffers) {
@@ -1520,6 +1775,20 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
                                      !inst.Arg(5).IsEmpty()))
                 selected[handle & 0xffff] = true;
             const auto sampler = info.samplers[handle >> 16].GetSharp(info);
+            const bool explicit_lod = inst.GetOpcode() == IR::Opcode::ImageSampleExplicitLod ||
+                                      inst.GetOpcode() == IR::Opcode::ImageSampleDrefExplicitLod;
+            const bool anisotropic = AmdGpu::IsAnisoFilter(sampler.xy_min_filter) ||
+                                     AmdGpu::IsAnisoFilter(sampler.xy_mag_filter);
+            const bool spatial_point_filter = sampler.xy_min_filter == AmdGpu::Filter::AnisoPoint ||
+                                              sampler.xy_mag_filter == AmdGpu::Filter::AnisoPoint;
+            const bool manual_anisotropic_path = anisotropic && !gather && !explicit_lod &&
+                                                 inst.GetOpcode() != IR::Opcode::ImageQueryLod &&
+                                                 (inst.GetOpcode() == IR::Opcode::ImageGradient ||
+                                                  info.sw_stage == Shader::SwStage::Fragment);
+            if (SamplerFilterPolicy::RequiresAnisotropicLowering(
+                    manual_anisotropic_path, spatial_point_filter,
+                    aniso_filter_with_point_mip_supported, sampler.mip_filter.Value()))
+                selected[handle & 0xffff] = true;
             const auto manual_mode = [](AmdGpu::ClampMode mode) {
                 return mode == AmdGpu::ClampMode::ClampHalfBorder ||
                        mode == AmdGpu::ClampMode::MirrorOnceHalfBorder ||
@@ -1606,8 +1875,12 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             continue;
         const auto& layout = layouts[i];
         const auto sharp = info.images[i].GetSharp(info);
-        const auto data_fmt = sharp.GetDataFmt();
+        const auto data_fmt = ShaderDataFormat(sharp);
         if (layout.props.is_block) {
+            const auto& resource = info.images[i];
+            if (resource.is_written || resource.is_feedback || resource.is_atomic ||
+                image_operations[i].store || image_operations[i].atomic)
+                throw std::runtime_error("BC image writes must use a shared raw buffer view");
             if (data_fmt < AmdGpu::DataFormat::FormatBc1 ||
                 data_fmt > AmdGpu::DataFormat::FormatBc7)
                 throw std::runtime_error("Shared compressed image views support BC1-BC7");
@@ -1632,6 +1905,7 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
         case AmdGpu::DataFormat::Format2_10_10_10:
         case AmdGpu::DataFormat::Format5_6_5:
         case AmdGpu::DataFormat::Format1_5_5_5:
+        case AmdGpu::DataFormat::Format5_5_5_1:
         case AmdGpu::DataFormat::Format4_4_4_4:
         case AmdGpu::DataFormat::Format5_9_9_9:
         case AmdGpu::DataFormat::Format8_24:
@@ -1666,24 +1940,29 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
         }
         const bool bptc =
             data_fmt == AmdGpu::DataFormat::FormatBc6 || data_fmt == AmdGpu::DataFormat::FormatBc7;
-        const u64 bytes =
-            (u64(layout.guest_size) / (layout.num_bits / 8) + (bptc ? Bptc::Tables.size() : 0)) *
-            sizeof(u32);
-        if (info.buffers.size() + 2 > Shader::NUM_BUFFERS ||
+        const bool linear_bc = layout.props.is_block && !layout.props.is_tiled;
+        if (linear_bc && (!layout.guest_size || layout.guest_size > 64 * 1024 * 1024))
+            throw std::runtime_error("Shared linear BC image exceeds storage budget");
+        const u64 address_entries = linear_bc ? 0 : u64(layout.guest_size) / (layout.num_bits / 8);
+        const u64 bytes = (address_entries + (bptc ? Bptc::Tables.size() : 0)) * sizeof(u32);
+        if (info.buffers.size() + 1 + (bytes != 0) > Shader::NUM_BUFFERS ||
             table_bytes + bytes > 64ULL * 1024 * 1024)
             throw std::runtime_error("Shared image address tables exceed shader resource budget");
         table_bytes += bytes;
-        auto table = VideoCore::BuildImageAddressTable(layout);
+        auto table = linear_bc ? std::vector<u32>{} : VideoCore::BuildImageAddressTable(layout);
         const u32 bptc_start = table.size();
         if (bptc)
             table.insert(table.end(), Bptc::Tables.begin(), Bptc::Tables.end());
         const auto resource = info.images[i];
         const u32 data = AddBuffer(info, layout.guest_address, layout.guest_size,
                                    resource.is_written, Shader::BufferType::Guest);
-        const u32 addresses = AddBuffer(info, 1, table.size() * sizeof(u32), false,
-                                        Shader::BufferType::ImageAddressTable);
-        shader.image_address_tables.emplace(addresses, std::move(table));
-        aliases[i] = ImageAlias{layout, sharp, resource, data, addresses, bptc_start};
+        u32 addresses{};
+        if (!table.empty()) {
+            addresses = AddBuffer(info, 1, table.size() * sizeof(u32), false,
+                                  Shader::BufferType::ImageAddressTable);
+            shader.image_address_tables.emplace(addresses, std::move(table));
+        }
+        aliases[i] = ImageAlias{layout, sharp, resource, data, addresses, bptc_start, linear_bc};
     }
     std::vector<u32> remap(info.images.size());
     u32 retained{};
@@ -1773,9 +2052,16 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
                         return LoadTexel(ir, image, IR::U32{address});
                     const auto words = ir.LoadBufferU32(image.info.num_bits == 64 ? 2u : 4u, data,
                                                         IR::U32{address}, {});
-                    return DecodeCompressed(ir, image, words,
-                                            IR::U32{ir.CompositeExtract(inst.Arg(1), 0)},
-                                            IR::U32{ir.CompositeExtract(inst.Arg(1), 1)});
+                    const auto type = image.sharp.GetViewType(image.resource.is_array);
+                    const auto coords = inst.Arg(1);
+                    const auto x = type == AmdGpu::ImageType::Color1D
+                                       ? IR::U32{coords}
+                                       : IR::U32{ir.CompositeExtract(coords, 0)};
+                    const auto y = type == AmdGpu::ImageType::Color1D ||
+                                           type == AmdGpu::ImageType::Color1DArray
+                                       ? ir.Imm32(0u)
+                                       : IR::U32{ir.CompositeExtract(coords, 1)};
+                    return DecodeCompressed(ir, image, words, x, y);
                 }();
                 const auto in_bounds =
                     ir.ILessThan(byte_address, ir.Imm32(image.info.guest_size), false);
@@ -1789,7 +2075,7 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
                 if ((!image.resource.is_written && !image.resource.is_feedback) ||
                     read_info.is_sampled_read) {
                     if (image.sharp.GetNumberFmt() == AmdGpu::NumberFormat::Srgb)
-                        value = IR::ApplyForceDegamma(ir, value);
+                        value = DecodeSrgbTexel(ir, image, value);
                     value = IR::ApplySwizzle(ir, value, image.sharp.DstSelect(),
                                              AmdGpu::IsInteger(image.sharp.GetNumberFmt()));
                 }

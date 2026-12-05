@@ -185,11 +185,15 @@ struct Scissor {
     }
 
     u32 GetWidth() const {
-        return static_cast<u32>(Clamp(bottom_right_x) - Clamp(top_left_x));
+        const auto left = Clamp(top_left_x);
+        const auto right = Clamp(bottom_right_x);
+        return right > left ? u32(right - left) : 0;
     }
 
     u32 GetHeight() const {
-        return static_cast<u32>(Clamp(bottom_right_y) - Clamp(top_left_y));
+        const auto top = Clamp(top_left_y);
+        const auto bottom = Clamp(bottom_right_y);
+        return bottom > top ? u32(bottom - top) : 0;
     }
 };
 

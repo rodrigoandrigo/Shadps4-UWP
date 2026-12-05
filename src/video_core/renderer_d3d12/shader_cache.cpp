@@ -2,19 +2,20 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <appmodel.h>
 #include <d3d12shader.h>
 #include <spirv_hlsl.hpp>
 #include <winrt/base.h>
 #include "common/elf_info.h"
 #include "core/emulator_settings.h"
-#include "externals/mesa-uwp/src/microsoft/spirv_to_dxil/spirv_to_dxil.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
@@ -193,11 +194,8 @@ struct CompilerModule {
         if (!handle)
             throw std::runtime_error("Cannot load native shader compiler module");
     }
-    ~CompilerModule() {
-        FreeLibrary(handle);
-    }
-    template <typename T>
-    T Function(const char* name) const {
+    ~CompilerModule() { FreeLibrary(handle); }
+    template <typename T> T Function(const char* name) const {
         const auto function = reinterpret_cast<T>(GetProcAddress(handle, name));
         if (!function)
             throw std::runtime_error("Missing native shader compiler entry point");
@@ -224,22 +222,45 @@ std::string SemanticMember(const std::string& source, std::string_view structure
         throw std::runtime_error("Invalid HLSL stage semantic member");
     return source.substr(first, last - first);
 }
-void RemapGeometryPrimitiveInput(std::string& source) {
+constexpr std::pair<std::string_view, std::string_view> GeometryReplaySemantics[]{
+    {"SV_PrimitiveID", "SHAD_PRIMITIVE_ID"},
+    {"SV_ViewportArrayIndex", "SHAD_VIEWPORT_INDEX"},
+    {"SV_RenderTargetArrayIndex", "SHAD_LAYER_INDEX"},
+};
+bool IsRasterIndex(std::string_view semantic) {
+    return semantic == "SV_ViewportArrayIndex" || semantic == "SV_RenderTargetArrayIndex";
+}
+void RemapGeometryReplayInput(std::string& source, bool raster_indices_only = false) {
     const auto first = source.find("struct SPIRV_Cross_Output");
     if (first == std::string::npos)
         return;
     const auto last = source.find("};", first);
     auto input_declaration = source.substr(first, last + 2 - first);
-    const auto semantic = input_declaration.find("SV_PrimitiveID");
+    const bool replay = source.find("#define SHAD_GEOMETRY_REPLAY_INPUT 1") != std::string::npos;
+    bool changed{};
+    for (const auto& [semantic, replacement] : GeometryReplaySemantics) {
+        if (raster_indices_only ? !IsRasterIndex(semantic)
+                                : (!replay && semantic != "SV_PrimitiveID"))
+            continue;
+        if (const auto offset = input_declaration.find(semantic); offset != std::string::npos) {
+            input_declaration.replace(offset, semantic.size(), replacement);
+            changed = true;
+        }
+    }
     const std::regex signature{R"(SPIRV_Cross_Output input\[(\d+)\])"};
     std::smatch match;
     const auto main = source.find("void main(");
-    if (semantic == std::string::npos || main == std::string::npos)
+    if (!changed || main == std::string::npos)
         return;
     auto entry = source.substr(main);
-    if (!std::regex_search(entry, match, signature))
+    const auto body = entry.find('{');
+    if (body == std::string::npos)
         return;
-    input_declaration.replace(semantic, 14, "TEXCOORD32");
+    const auto parameters = entry.substr(0, body);
+    // Generated helpers can unpack to a local input[] of the same type.
+    // Remap only the geometry shader's entry parameters, never that local.
+    if (!std::regex_search(parameters, match, signature))
+        return;
     input_declaration.replace(input_declaration.find("SPIRV_Cross_Output"), 18, "Capture_Output");
     const u32 count = std::stoul(match[1].str());
     entry.replace(match.position(), match.length(),
@@ -460,6 +481,16 @@ NativeCapabilitySnapshot QueryNativeDeviceCapabilities(ID3D12Device* device,
     D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
     winrt::check_hresult(
         device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options)));
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options3{};
+    const HRESULT options3_status =
+        device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options3, sizeof(options3));
+    if (options3_status == E_INVALIDARG) {
+        LOG_WARNING(Core, "D3D12_OPTIONS3 query unavailable; fragment barycentrics disabled");
+    } else {
+        winrt::check_hresult(options3_status);
+    }
+    const bool fragment_shader_barycentrics_supported =
+        SUCCEEDED(options3_status) && bool(options3.BarycentricsSupported);
     constexpr D3D_FEATURE_LEVEL requested_feature_levels[]{D3D_FEATURE_LEVEL_11_1,
                                                            D3D_FEATURE_LEVEL_11_0};
     D3D12_FEATURE_DATA_FEATURE_LEVELS feature_levels{};
@@ -479,6 +510,7 @@ NativeCapabilitySnapshot QueryNativeDeviceCapabilities(ID3D12Device* device,
         .double_precision_float_shader_ops = bool(options.DoublePrecisionFloatShaderOps),
         .viewport_index_from_any_shader_without_gs = bool(
             options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation),
+        .fragment_shader_barycentrics_supported = fragment_shader_barycentrics_supported,
     };
     const auto failure = RequiredCapabilityFailure(capabilities);
     if (failure != NativeCapabilityFailure::None) {
@@ -492,7 +524,8 @@ NativeCapabilitySnapshot QueryNativeDeviceCapabilities(ID3D12Device* device,
     return capabilities;
 }
 void ShaderCache::Initialize(ID3D12Device* device, const ResourceCache* resources,
-                             D3D_SHADER_MODEL maximum_model) {
+                             D3D_SHADER_MODEL maximum_model,
+                             bool aniso_filter_with_point_mip_supported) {
     variants.clear();
     variant_bytes = 0;
     variant_age = 0;
@@ -501,6 +534,7 @@ void ShaderCache::Initialize(ID3D12Device* device, const ResourceCache* resource
     cache_bytes = 0;
     this->resources = resources;
     native_device = device;
+    this->aniso_filter_with_point_mip_supported = aniso_filter_with_point_mip_supported;
     descriptor_tier = DescriptorBindingTier::Tier1;
     feature_level_11_1_or_higher = false;
     viewport_index_from_any_shader_without_gs = false;
@@ -512,6 +546,8 @@ void ShaderCache::Initialize(ID3D12Device* device, const ResourceCache* resource
         capabilities.viewport_index_from_any_shader_without_gs;
     LOG_INFO(Core, "[UWP stage] viewport index from VS/DS without GS={}",
              viewport_index_from_any_shader_without_gs);
+    LOG_INFO(Core, "[UWP stage] anisotropic point-mip filter support={}",
+             aniso_filter_with_point_mip_supported);
     const auto reported_model = static_cast<D3D_SHADER_MODEL>(capabilities.shader_model);
     shader_model =
         reported_model >= D3D_SHADER_MODEL_6_6 ? D3D_SHADER_MODEL_6_6 : D3D_SHADER_MODEL_6_4;
@@ -530,12 +566,16 @@ void ShaderCache::Initialize(ID3D12Device* device, const ResourceCache* resource
     winrt::check_hresult(DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler)));
     profile.supported_spirv = 0x00010300;
     profile.is_d3d12_profile = true;
+    profile.supports_fragment_shader_barycentric =
+        capabilities.fragment_shader_barycentrics_supported;
     profile.subgroup_size = 64;
     profile.max_viewport_width = D3D12_VIEWPORT_BOUNDS_MAX;
     profile.max_viewport_height = D3D12_VIEWPORT_BOUNDS_MAX;
     profile.max_shared_memory_size = D3D12_CS_TGSM_REGISTER_COUNT * sizeof(u32);
     profile.support_bda = true;
     profile.support_int64 = capabilities.int64_shader_ops;
+    LOG_INFO(Core, "[UWP stage] fragment shader barycentrics={}",
+             profile.supports_fragment_shader_barycentric);
     // SM6.6 can require WaveSize(64); without that attribute (SM6.4), only a device
     // reporting an exact 64-lane range can safely run guest wave64 cross-lane code.
     const bool dpp_wave64_compatible =
@@ -656,6 +696,8 @@ void TessellationLink::ValidateNativeTopology() const {
         throw std::runtime_error("Invalid native tessellation domain");
     if (u32(topology) > u32(AmdGpu::TessellationTopology::TriangleCcw))
         throw std::runtime_error("Invalid native tessellation output topology");
+    if (u32(partitioning) > u32(AmdGpu::TessellationPartitioning::FracEven))
+        throw std::runtime_error("Invalid HLSL tessellation partitioning");
     if ((type == AmdGpu::TessellationType::Isoline &&
          topology != AmdGpu::TessellationTopology::Line &&
          topology != AmdGpu::TessellationTopology::Point) ||
@@ -822,7 +864,8 @@ PreparedShader ShaderCache::Prepare(std::unique_ptr<TranslatedShader> translated
             if (buffer.buffer_type == Shader::BufferType::Guest)
                 buffer.is_coherent = true;
     const bool image_aliases =
-        LowerImageBufferAliases(result, program, resources, stage_resources, native_device);
+        LowerImageBufferAliases(result, program, resources, stage_resources, native_device,
+                                aniso_filter_with_point_mip_supported);
     if (LowerBufferAliases(result, program, resources) || image_aliases || index_fetch) {
         Shader::Optimization::ConstantPropagationPass(program.post_order_blocks);
         Shader::Optimization::DeadCodeEliminationPass(program);
@@ -890,10 +933,11 @@ CompiledShader ShaderCache::Finalize(PreparedShader& prepared, bool flip_y, bool
                                  link ? &*link : nullptr, peer, depth_bounds, flip_x);
     return std::move(result);
 }
-std::shared_ptr<const ShaderBinary> ShaderCache::CompileSpirv(
-    std::span<const u32> words, Shader::SwStage stage, bool flip_y, bool sample_mask,
-    bool sample_shading, const TessellationLink* tessellation_link, std::span<const u32> peer,
-    bool depth_bounds, bool flip_x) {
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompileSpirv(std::span<const u32> words, Shader::SwStage stage, bool flip_y,
+                          bool sample_mask, bool sample_shading,
+                          const TessellationLink* tessellation_link, std::span<const u32> peer,
+                          bool depth_bounds, bool flip_x) {
     if (words.size() < 5 || words.size() > 4 * 1024 * 1024 || words[0] != spv::MagicNumber)
         throw std::runtime_error("Invalid guest SPIR-V module");
     if (depth_bounds)
@@ -1049,38 +1093,124 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileSpirv(
     auto options = cross.get_hlsl_options();
     options.shader_model = shader_model >= D3D_SHADER_MODEL_6_6 ? 66 : 64;
     options.force_storage_buffer_as_uav = true;
+    options.point_size_compat = true;
+    options.preserve_point_size = true;
     options.support_nonzero_base_vertex_base_instance = true;
+    if (tessellation_link) {
+        if (!tessellation_link->input_control_points || !tessellation_link->output_control_points ||
+            tessellation_link->input_control_points > 32 ||
+            tessellation_link->output_control_points > 32)
+            throw std::runtime_error("Invalid HLSL tessellation control point count");
+        options.tessellation_input_control_points = tessellation_link->input_control_points;
+        options.tessellation_output_control_points = tessellation_link->output_control_points;
+        options.tessellation_domain =
+            tessellation_link->type == AmdGpu::TessellationType::Triangle ? "tri"
+            : tessellation_link->type == AmdGpu::TessellationType::Quad   ? "quad"
+                                                                          : "isoline";
+        options.tessellation_partitioning =
+            tessellation_link->partitioning == AmdGpu::TessellationPartitioning::FracOdd
+                ? "fractional_odd"
+            : tessellation_link->partitioning == AmdGpu::TessellationPartitioning::FracEven
+                ? "fractional_even"
+                : "integer";
+        options.tessellation_topology =
+            tessellation_link->topology == AmdGpu::TessellationTopology::Point  ? "point"
+            : tessellation_link->topology == AmdGpu::TessellationTopology::Line ? "line"
+            : tessellation_link->topology == AmdGpu::TessellationTopology::TriangleCcw
+                ? "triangle_ccw"
+                : "triangle_cw";
+        const auto control_words = stage == Shader::SwStage::TessellationControl ? words : peer;
+        if (control_words.empty())
+            throw std::runtime_error("HLSL tessellation requires the control stage interface");
+        spirv_cross::Compiler control{control_words.data(), control_words.size()};
+        const auto control_entries = control.get_entry_points_and_stages();
+        if (control_entries.size() != 1 ||
+            control_entries.front().execution_model != spv::ExecutionModelTessellationControl ||
+            control.get_execution_mode_argument(spv::ExecutionModeOutputVertices) !=
+                tessellation_link->output_control_points)
+            throw std::runtime_error("HLSL tessellation control metadata does not match SPIR-V");
+        control.update_active_builtins();
+        const auto control_resources = control.get_shader_resources();
+        for (const auto& resource : control_resources.stage_outputs) {
+            const auto& type = control.get_type(resource.type_id);
+            if ((type.basetype != spirv_cross::SPIRType::Float &&
+                 type.basetype != spirv_cross::SPIRType::Int &&
+                 type.basetype != spirv_cross::SPIRType::UInt) ||
+                type.width != 32 || !type.columns || type.columns > 4)
+                throw std::runtime_error("Unsupported HLSL tessellation interface type");
+            spirv_cross::CompilerHLSL::Options::TessellationField field{};
+            field.location = control.get_decoration(resource.id, spv::DecorationLocation);
+            field.components = type.vecsize;
+            field.basetype = type.basetype;
+            field.columns = type.columns;
+            field.elements = type.columns;
+            field.patch = control.has_decoration(resource.id, spv::DecorationPatch);
+            if (!field.patch && type.array.empty())
+                throw std::runtime_error("Missing HLSL tessellation control point array");
+            const auto inner_dimensions = type.array.size() - (field.patch ? 0 : 1);
+            for (size_t dimension = 0; dimension < inner_dimensions; ++dimension) {
+                if (!type.array_size_literal[dimension] || !type.array[dimension] ||
+                    type.array[dimension] > 32 / field.elements)
+                    throw std::runtime_error("Invalid HLSL tessellation interface array");
+                field.array_dimensions.push_back(type.array[dimension]);
+                field.elements *= type.array[dimension];
+            }
+            options.tessellation_fields.push_back(field);
+        }
+        for (const auto& resource : control_resources.builtin_outputs) {
+            const auto builtin = resource.builtin;
+            if ((builtin != spv::BuiltInPosition && builtin != spv::BuiltInPointSize &&
+                 builtin != spv::BuiltInClipDistance && builtin != spv::BuiltInCullDistance) ||
+                !control.has_active_builtin(builtin, spv::StorageClassOutput))
+                continue;
+            const auto& type = control.get_type(resource.value_type_id);
+            if (type.basetype != spirv_cross::SPIRType::Float || type.width != 32 ||
+                type.columns != 1)
+                throw std::runtime_error("Unsupported HLSL tessellation builtin type");
+            spirv_cross::CompilerHLSL::Options::TessellationField field{};
+            field.builtin = builtin;
+            field.components = type.vecsize;
+            for (size_t dimension = 0; dimension < type.array.size(); ++dimension) {
+                if (!type.array_size_literal[dimension] || !type.array[dimension] ||
+                    type.array[dimension] > 32 / field.elements)
+                    throw std::runtime_error("Invalid HLSL tessellation builtin array");
+                field.array_dimensions.push_back(type.array[dimension]);
+                field.elements *= type.array[dimension];
+            }
+            options.tessellation_fields.push_back(field);
+        }
+        std::ranges::sort(options.tessellation_fields, [](const auto& a, const auto& b) {
+            return std::tuple{a.patch, a.builtin, a.location} <
+                   std::tuple{b.patch, b.builtin, b.location};
+        });
+        if (stage == Shader::SwStage::TessellationControl && subgroup)
+            throw std::runtime_error(
+                "Patch-serial HLSL tessellation cannot preserve subgroup operations");
+    }
     cross.set_hlsl_aux_buffer_binding(spirv_cross::HLSL_AUX_BINDING_BASE_VERTEX_INSTANCE, 1, 0);
     cross.set_hlsl_options(options);
     const bool tessellation =
         stage == Shader::SwStage::TessellationControl || stage == Shader::SwStage::TessellationEval;
-    const bool native_spirv = tessellation || stage == Shader::SwStage::Geometry;
     if (!tessellation && tessellation_link)
         throw std::runtime_error("Tessellation metadata supplied for a different shader stage");
     if (tessellation && !tessellation_link)
         throw std::runtime_error("Native tessellation compilation requires linked stage metadata");
-    if (native_spirv)
-        CompileNativeSpirv(words, *result, stage, flip_y, tessellation_link, peer, flip_x);
-    else {
-        result->hlsl = cross.compile();
-        for (size_t offset = 5; offset < words.size();) {
-            const u32 length = words[offset] >> 16;
-            if (!length || length > words.size() - offset)
-                throw std::runtime_error("Invalid numeric SPIR-V instruction");
-            if ((words[offset] & 0xffff) == spv::OpExecutionMode && length == 4 &&
-                words[offset + 3] == 32) {
-                if (words[offset + 2] == spv::ExecutionModeDenormPreserve)
-                    result->hlsl.insert(0, "#define SHAD_FP32_DENORM_PRESERVE 1\n");
-                else if (words[offset + 2] == spv::ExecutionModeDenormFlushToZero)
-                    result->hlsl.insert(0, "#define SHAD_FP32_DENORM_FLUSH 1\n");
-            }
-            offset += length;
+    result->hlsl = cross.compile();
+    for (size_t offset = 5; offset < words.size();) {
+        const u32 length = words[offset] >> 16;
+        if (!length || length > words.size() - offset)
+            throw std::runtime_error("Invalid numeric SPIR-V instruction");
+        if ((words[offset] & 0xffff) == spv::OpExecutionMode && length == 4 &&
+            words[offset + 3] == 32) {
+            if (words[offset + 2] == spv::ExecutionModeDenormPreserve)
+                result->hlsl.insert(0, "#define SHAD_FP32_DENORM_PRESERVE 1\n");
+            else if (words[offset + 2] == spv::ExecutionModeDenormFlushToZero)
+                result->hlsl.insert(0, "#define SHAD_FP32_DENORM_FLUSH 1\n");
         }
+        offset += length;
     }
-    if (!native_spirv) {
-        AlignSemanticRows(result->hlsl, "SPIRV_Cross_Input");
-        AlignSemanticRows(result->hlsl, "SPIRV_Cross_Output");
-    }
+    AlignSemanticRows(result->hlsl, "SPIRV_Cross_Input");
+    AlignSemanticRows(result->hlsl, "SPIRV_Cross_Output");
     if (sample_mask || sample_shading) {
         if (stage != Shader::SwStage::Fragment)
             throw std::runtime_error("Sample masks require a fragment shader");
@@ -1092,10 +1222,7 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileSpirv(
             throw std::runtime_error("Missing guest compute workgroup declaration");
         result->hlsl.insert(entry, "[WaveSize(64)]\n");
     }
-    if (!native_spirv)
-        CompileHlsl(*result, stage);
-    else if (stage == Shader::SwStage::Geometry || stage == Shader::SwStage::TessellationEval)
-        result->hlsl = OutputInterface(*result);
+    CompileHlsl(*result, stage);
     persistent.Store(disk_key, EncodeBinary(*result));
     Remember(std::move(key), result);
     return result;
@@ -1129,18 +1256,21 @@ void ShaderCache::Remember(std::vector<u32> key, std::shared_ptr<const ShaderBin
     cache_bytes += bytes_used;
     cache.emplace(std::move(key), result);
 }
-std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
-    const ShaderBinary& fragment, float alpha, const StageOutput& primary_output) {
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompileBlendOutputRemap(const ShaderBinary& fragment,
+                                     const StageOutput& primary_output,
+                                     std::optional<float> secondary_alpha) {
     auto source = fragment.hlsl;
     const auto entry = source.find(" main(");
     if (primary_output.semantic != "SV_Target" || primary_output.index >= 8 ||
-        primary_output.integer || primary_output.component_mask != 0x0f ||
+        primary_output.component_mask != 0x0f ||
+        (primary_output.integer && (primary_output.components != 4 || secondary_alpha)) ||
         entry == std::string::npos)
-        throw std::runtime_error(
-            "Constant alpha blending requires one fully reflected floating-point color output");
+        throw std::runtime_error("Blend output remapping requires one fully reflected float4 or "
+                                 "non-secondary int4 output");
     const auto guest_semantic = "SV_Target" + std::to_string(primary_output.index);
     if (SemanticMember(source, "SPIRV_Cross_Output", guest_semantic).empty())
-        throw std::runtime_error("Constant alpha blend output metadata does not match HLSL");
+        throw std::runtime_error("Blend output remap metadata does not match HLSL");
     const auto close = source.find(')', entry);
     if (close == std::string::npos)
         throw std::runtime_error("Invalid constant alpha blend fragment entry");
@@ -1151,7 +1281,7 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
         std::istringstream declaration(argument);
         std::string type, name;
         if (!(declaration >> type >> name))
-            throw std::runtime_error("Invalid constant alpha blend fragment argument");
+            throw std::runtime_error("Invalid blend output remap fragment argument");
         if (!forwarded.empty())
             forwarded += ", ";
         forwarded += name;
@@ -1159,7 +1289,7 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
     const auto output_start = source.find("struct SPIRV_Cross_Output");
     const auto output_end = source.find("};", output_start);
     if (output_start == std::string::npos || output_end == std::string::npos)
-        throw std::runtime_error("Missing constant alpha blend output interface");
+        throw std::runtime_error("Missing blend output remap interface");
     const std::regex members{R"(((?:float|uint|int)[1-4]?)\s+(\w+)\s*:\s*(\w+)\s*;)"};
     const auto output = source.substr(output_start, output_end - output_start);
     std::string declaration = "\nstruct ShadBlendOutput {\n", copies;
@@ -1171,10 +1301,15 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
         if (semantic.starts_with("SV_Target")) {
             if (semantic != guest_semantic)
                 continue;
+            const auto expected_type = primary_output.integer
+                                           ? primary_output.signed_integer ? "int4" : "uint4"
+                                           : "float4";
+            if ((*field)[1].str() != expected_type)
+                throw std::runtime_error("Blend output remap type does not match DXIL reflection");
             auto member = field->str();
             const auto semantic_offset = member.rfind(guest_semantic);
             if (semantic_offset == std::string::npos)
-                throw std::runtime_error("Invalid constant alpha blend output semantic");
+                throw std::runtime_error("Invalid blend output remap semantic");
             member.replace(semantic_offset, guest_semantic.size(), "SV_Target0");
             declaration += member + "\n";
             copied_primary_output = true;
@@ -1184,8 +1319,10 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
         copies += "value." + name + " = guest." + name + ";\n";
     }
     if (!copied_primary_output)
-        throw std::runtime_error("Constant alpha blend output disappeared from HLSL interface");
-    declaration += "float4 shadBlendAlpha : SV_Target1; };\n";
+        throw std::runtime_error("Blend output disappeared from HLSL interface");
+    if (secondary_alpha)
+        declaration += "float4 shadBlendAlpha : SV_Target1;\n";
+    declaration += "};\n";
     const auto renamed = source.find(" main(");
     source.replace(renamed + 1, 4, "shad_blend_guest_main");
     source += declaration;
@@ -1194,7 +1331,9 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileConstantAlphaBlend(
     source += "\nShadBlendOutput main(" + arguments + ") {\n";
     source += "SPIRV_Cross_Output guest = shad_blend_guest_main(" + forwarded + ");\n";
     source += "ShadBlendOutput value;\n" + copies;
-    source += fmt::format("value.shadBlendAlpha = asfloat({}u).xxxx;\n", std::bit_cast<u32>(alpha));
+    if (secondary_alpha)
+        source += fmt::format("value.shadBlendAlpha = asfloat({}u).xxxx;\n",
+                              std::bit_cast<u32>(*secondary_alpha));
     source += "return value; }\n";
     std::vector<u32> key{UINT32_MAX - 6, u32(shader_model)};
     for (const unsigned char character : source)
@@ -1223,25 +1362,63 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileFaceFragment(const Shade
         throw std::runtime_error("Missing fragment entry body");
     source.insert(body + 1,
                   "\n" + match[1].str() + "." + field + " = " + (front ? "true" : "false") + ";\n");
-    return CompileHelperHlsl(source, Shader::SwStage::Fragment);
+    std::vector<u32> key{UINT32_MAX - 8, u32(shader_model), u32(fragment.bindings.size())};
+    for (const auto& binding : fragment.bindings)
+        key.insert(key.end(), {u32(binding.kind), u32(binding.type), binding.binding, binding.space,
+                               binding.count});
+    for (const unsigned char character : source)
+        key.push_back(character);
+    if (const auto found = cache.find(key); found != cache.end())
+        return found->second;
+    auto result = std::make_shared<ShaderBinary>(fragment);
+    result->hlsl = std::move(source);
+    CompileHlsl(*result, Shader::SwStage::Fragment);
+    Remember(std::move(key), result);
+    return result;
 }
-std::shared_ptr<const ShaderBinary> ShaderCache::CompilePointFill(
-    const ShaderBinary& vertex, bool keep_front, bool front_ccw, bool cull,
-    const Shader::HwFragmentRuntimeInfo* fragment, bool masks) {
-    const auto first = vertex.hlsl.find("struct SPIRV_Cross_Output");
-    const auto last = vertex.hlsl.find("};", first);
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompilePointFill(const ShaderBinary& vertex, bool keep_front, bool front_ccw,
+                              bool cull, const Shader::HwFragmentRuntimeInfo* fragment, bool masks,
+                              bool replay, bool native_primitive, const ShaderBinary* remapped) {
+    if ((replay && native_primitive) || (remapped && !native_primitive))
+        throw std::runtime_error("Point fill has competing input signatures");
+    const auto point_interface = native_primitive ? OutputInterface(vertex) : vertex.hlsl;
+    const auto first = point_interface.find("struct SPIRV_Cross_Output");
+    const auto last = point_interface.find("};", first);
     if (first == std::string::npos || last == std::string::npos || last - first > 16384)
         throw std::runtime_error("Invalid point fill vertex interface");
-    const auto position = SemanticMember(vertex.hlsl, "SPIRV_Cross_Output", "SV_Position");
+    const auto position = SemanticMember(point_interface, "SPIRV_Cross_Output", "SV_Position");
     if (position.empty())
         throw std::runtime_error("Point fill requires a position export");
     auto result = std::make_shared<ShaderBinary>();
-    result->hlsl = vertex.hlsl.substr(first, last + 2 - first);
+    result->hlsl = (replay ? "#define SHAD_GEOMETRY_REPLAY_INPUT 1\n" : "") +
+                   point_interface.substr(first, last + 2 - first);
+    if (native_primitive) {
+        if (!SemanticMember(point_interface, "SPIRV_Cross_Output", "SV_PrimitiveID").empty())
+            throw std::runtime_error("Point fill requires native triangle primitive numbering");
+        auto input = OutputInterface(remapped ? *remapped : vertex);
+        constexpr std::string_view name = "SPIRV_Cross_Output";
+        input.replace(input.find(name), name.size(), "PointFillInput");
+        AddSemanticMember(result->hlsl, name, "uint shadPointPrimitive : SV_PrimitiveID;");
+        result->hlsl += "\n" + input;
+    }
     if (masks)
         result->hlsl +=
             "cbuffer FaceMask : register(b0,space100) { uint face_batch; uint polygon_mask; };\n";
-    result->hlsl += "\n[maxvertexcount(3)]\nvoid main(triangle SPIRV_Cross_Output input[3], "
-                    "inout PointStream<SPIRV_Cross_Output> stream) {\n";
+    result->hlsl += "\n[maxvertexcount(3)]\nvoid main(triangle ";
+    result->hlsl += native_primitive ? "PointFillInput routed[3], uint primitive : SV_PrimitiveID, "
+                                     : "SPIRV_Cross_Output input[3], ";
+    result->hlsl += "inout PointStream<SPIRV_Cross_Output> stream) {\n";
+    if (native_primitive) {
+        const auto fields = StageOutputs(vertex);
+        const auto mapping =
+            remapped ? LinkRasterIndexOutputs(fields, *remapped) : std::vector<u32>{};
+        result->hlsl += "SPIRV_Cross_Output input[3]; for (uint i = 0; i < 3; ++i) {\n";
+        for (u32 field = 0; field < fields.size(); ++field)
+            result->hlsl += "input[i].p" + std::to_string(field) + " = routed[i].p" +
+                            std::to_string(remapped ? mapping[field] : field) + ";\n";
+        result->hlsl += "input[i].shadPointPrimitive = primitive; }\n";
+    }
     for (u32 i = 0; i < 3; ++i)
         result->hlsl += "float4 h" + std::to_string(i) + " = input[" + std::to_string(i) + "]." +
                         position + ";\n";
@@ -1261,11 +1438,18 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompilePointFill(
                 const auto& item = fragment->inputs[input];
                 if (!item.is_flat)
                     continue;
-                const auto field = SemanticMember(vertex.hlsl, "SPIRV_Cross_Output",
+                const auto field = SemanticMember(point_interface, "SPIRV_Cross_Output",
                                                   "TEXCOORD" + std::to_string(item.param_index));
                 if (!field.empty())
                     result->hlsl += "value." + field + " = input[0]." + field + ";\n";
             }
+        // Every point belongs to the original triangle, not to a separately
+        // submitted vertex. Keep the leading vertex's raster routing.
+        for (const auto* semantic : {"SV_ViewportArrayIndex", "SV_RenderTargetArrayIndex"}) {
+            const auto field = SemanticMember(point_interface, "SPIRV_Cross_Output", semantic);
+            if (!field.empty())
+                result->hlsl += "value." + field + " = input[0]." + field + ";\n";
+        }
         result->hlsl += "stream.Append(value); }\n";
     }
     result->hlsl += "}\n";
@@ -1286,27 +1470,111 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompilePointFill(
     cache.emplace(std::move(key), result);
     return result;
 }
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompilePointExpand(const ShaderBinary& source,
+                                const std::array<f32, 32>& viewport_dims, bool depth_clip,
+                                bool replay, const ShaderBinary* remapped) {
+    if (replay && remapped)
+        throw std::runtime_error("Point expansion has two competing input signatures");
+    const auto outputs = StageOutputs(source);
+    const auto mapping = remapped ? LinkRasterIndexOutputs(outputs, *remapped) : std::vector<u32>{};
+    auto input = remapped ? OutputInterface(*remapped)
+                 : replay ? GeometryReplayInterface(source)
+                          : OutputInterface(source);
+    auto output = OutputInterface(source);
+    const auto input_position = SemanticMember(input, "SPIRV_Cross_Output", "SV_Position");
+    const auto output_position = SemanticMember(output, "SPIRV_Cross_Output", "SV_Position");
+    if (input_position.empty() || output_position.empty())
+        throw std::runtime_error("Point expansion requires a position export");
+    const auto size = SemanticMember(input, "SPIRV_Cross_Output", "PSIZE0");
+    const auto viewport =
+        SemanticMember(input, "SPIRV_Cross_Output",
+                       (remapped || replay) ? "SHAD_VIEWPORT_INDEX" : "SV_ViewportArrayIndex");
+    const auto primitive_id = SemanticMember(output, "SPIRV_Cross_Output", "SV_PrimitiveID");
+    if (primitive_id.empty())
+        output.insert(output.rfind("};"), "uint shadPointPrimitive : SV_PrimitiveID;\n");
+    input.replace(input.find("SPIRV_Cross_Output"), 18, "ShadPointInput");
+    std::string hlsl = input + output;
+    hlsl += "[maxvertexcount(4)] void main(point ShadPointInput input[1], uint primitive : "
+            "SV_PrimitiveID, inout TriangleStream<SPIRV_Cross_Output> stream) {\n";
+    hlsl += "float4 center = input[0]." + input_position +
+            ";\n"
+            "if (!all(isfinite(center)) || !(center.w > 0) || any(abs(center.xy) > center.ww)) "
+            "return;\n";
+    if (depth_clip)
+        hlsl += "if (center.z < 0 || center.z > center.w) return;\n";
+    hlsl += "float size = " + (size.empty() ? std::string("1.0") : "input[0]." + size) +
+            ";\n"
+            "if (!(size > 0) || !isfinite(size)) return;\n";
+    hlsl += "float dims[32] = {";
+    for (u32 i = 0; i < viewport_dims.size(); ++i) {
+        if (!std::isfinite(viewport_dims[i]) || viewport_dims[i] < 0)
+            throw std::runtime_error("Invalid point expansion viewport extent");
+        hlsl += (i ? "," : "") + fmt::format("{:.9e}", viewport_dims[i]);
+    }
+    hlsl += "};\nuint viewport = " +
+            (viewport.empty() ? std::string("0") : "uint(input[0]." + viewport + ")") +
+            ";\n"
+            "if (viewport >= 16) return; float2 extent = float2(dims[viewport*2], "
+            "dims[viewport*2+1]);\n"
+            "if (any(extent <= 0)) return;\n"
+            "float2 offset = size * center.w / extent;\n"
+            "float2 corners[4] = {float2(-1,-1),float2(-1,1),float2(1,-1),float2(1,1)};\n"
+            "for (uint corner = 0; corner < 4; ++corner) {\n"
+            "SPIRV_Cross_Output value;\n";
+    for (u32 i = 0; i < outputs.size(); ++i)
+        hlsl += "value.p" + std::to_string(i) + " = input[0].p" +
+                std::to_string(remapped ? mapping[i] : i) + ";\n";
+    if (primitive_id.empty())
+        hlsl += "value.shadPointPrimitive = primitive;\n";
+    hlsl += "value." + output_position +
+            ".xy += corners[corner] * offset;\n"
+            "stream.Append(value);\n}\nstream.RestartStrip();\n}\n";
+    return CompileHelperHlsl(hlsl, Shader::SwStage::Geometry);
+}
 std::shared_ptr<const ShaderBinary> ShaderCache::CompileLineExpand(
     const ShaderBinary& vertex, const Shader::HwFragmentRuntimeInfo& fragment, bool keep_front,
     bool front_ccw, D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type, bool adjacency, float width_px,
     u16 pattern, u16 repeat, bool pattern_msb_first, float pattern_scale,
     const std::array<f32, 32>& viewport_dims, bool cull, bool batches, bool masks, u32 linear_mask,
-    u32 flat_mask, bool depth_clip) {
-    const auto first = vertex.hlsl.find("struct SPIRV_Cross_Output");
-    const auto last = vertex.hlsl.find("};", first);
+    u32 flat_mask, bool depth_clip, bool replay, const ShaderBinary* remapped) {
+    if (replay && remapped)
+        throw std::runtime_error("Line expansion has two competing input signatures");
+    const auto output_interface = remapped ? OutputInterface(vertex) : vertex.hlsl;
+    const auto first = output_interface.find("struct SPIRV_Cross_Output");
+    const auto last = output_interface.find("};", first);
     if (first == std::string::npos || last == std::string::npos || last - first > 16384)
         throw std::runtime_error("Invalid line expansion vertex interface");
-    const auto position = SemanticMember(vertex.hlsl, "SPIRV_Cross_Output", "SV_Position");
+    const auto position = SemanticMember(output_interface, "SPIRV_Cross_Output", "SV_Position");
     if (position.empty())
         throw std::runtime_error("Line expansion requires a position export");
     const auto viewport_index =
-        SemanticMember(vertex.hlsl, "SPIRV_Cross_Output", "SV_ViewportArrayIndex");
+        SemanticMember(output_interface, "SPIRV_Cross_Output", "SV_ViewportArrayIndex");
     const bool stipple = pattern_scale > 0.f && pattern != u16(0xFFFF);
     const bool wire = topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     if (topology_type != D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE && !wire)
         throw std::runtime_error("Unsupported topology for line expansion");
     auto result = std::make_shared<ShaderBinary>();
-    result->hlsl = vertex.hlsl.substr(first, last + 2 - first);
+    result->hlsl = (replay ? "#define SHAD_GEOMETRY_REPLAY_INPUT 1\n" : "") +
+                   output_interface.substr(first, last + 2 - first);
+    const auto fields = StageOutputs(vertex);
+    if (remapped) {
+        if (!SemanticMember(output_interface, "SPIRV_Cross_Output", "SV_PrimitiveID").empty())
+            throw std::runtime_error("Raster index routing requires a native primitive ID");
+        const auto mapping = LinkRasterIndexOutputs(fields, *remapped);
+        result->hlsl.insert(result->hlsl.rfind("};"), "uint shadLinePrimitive : SV_PrimitiveID;\n");
+        auto input = OutputInterface(*remapped);
+        constexpr std::string_view structure = "SPIRV_Cross_Output";
+        input.replace(input.find(structure), structure.size(), "LineRasterInput");
+        result->hlsl +=
+            "\n" + input +
+            "SPIRV_Cross_Output UnpackLineInput(LineRasterInput input, uint primitive) {"
+            " SPIRV_Cross_Output value;\n";
+        for (u32 i = 0; i < fields.size(); ++i)
+            result->hlsl +=
+                "value.p" + std::to_string(i) + " = input.p" + std::to_string(mapping[i]) + ";\n";
+        result->hlsl += "value.shadLinePrimitive = primitive; return value; }\n";
+    }
     std::string input_type;
     u32 input_count{}, pair_count{};
     std::array<u32, 3> bases{};
@@ -1331,8 +1599,8 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileLineExpand(
         pair_count = 3;
         bases = {0u, 2u, 4u};
     }
-    u32 components{};
-    for (const auto& output : StageOutputs(vertex))
+    u32 components = remapped ? 1 : 0;
+    for (const auto& output : fields)
         components += output.components;
     const u32 windows_per_instance =
         stipple ? std::max(1u, std::min(128u, 1024u / (4 * components))) : 1u;
@@ -1343,11 +1611,20 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileLineExpand(
             (masks ? "uint polygon_mask; " : "") + "};\n";
     result->hlsl += "\n[maxvertexcount(" + std::to_string(4u * windows_per_instance) +
                     ")]\n[instance(" + std::to_string(stipple ? 32u : pair_count) +
-                    ")]\nvoid main(" + input_type + " SPIRV_Cross_Output input[" +
-                    std::to_string(input_count) +
-                    "], uint inst : SV_GSInstanceID, inout TriangleStream<SPIRV_Cross_Output> "
-                    "stream) {\n";
-    if (wire && cull) {
+                    ")]\nvoid main(" + input_type +
+                    (remapped ? " LineRasterInput routed[" : " SPIRV_Cross_Output input[") +
+                    std::to_string(input_count) + "], uint inst : SV_GSInstanceID, " +
+                    (remapped ? "uint primitive : SV_PrimitiveID, " : "") +
+                    "inout TriangleStream<SPIRV_Cross_Output> stream) {\n";
+    if (remapped) {
+        const auto count = std::to_string(input_count);
+        result->hlsl += "SPIRV_Cross_Output input[" + count + "]; for (uint i=0;i<" + count +
+                        ";++i) input[i] = UnpackLineInput(routed[i], primitive);\n";
+    }
+    const auto provoking_field = [&](std::string_view member) {
+        return "input[" + std::to_string(bases[0]) + "]." + std::string(member);
+    };
+    if (wire) {
         const auto at = [&](u32 offset) {
             return "input[" + std::to_string(bases[offset]) + "]." + position;
         };
@@ -1355,9 +1632,11 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileLineExpand(
                         "; float4 h2 = " + at(2) +
                         ";\nfloat det = h0.x * (h1.y * h2.w - h1.w * "
                         "h2.y) - h0.y * (h1.x * h2.w - h1.w * h2.x) + h0.w * (h1.x * h2.y - h1.y * "
-                        "h2.x);\nbool frontfacing = " +
-                        (front_ccw ? "det > 0.0" : "det < 0.0") + ";\nif (!(" +
-                        (keep_front ? "frontfacing" : "!frontfacing") + ")) return;\n";
+                        "h2.x);\n";
+        if (cull)
+            result->hlsl += std::string("bool frontfacing = ") +
+                            (front_ccw ? "det > 0.0" : "det < 0.0") + ";\nif (!(" +
+                            (keep_front ? "frontfacing" : "!frontfacing") + ")) return;\n";
     }
     result->hlsl += "if (inst >= " + std::to_string(instance_groups * pair_count) +
                     ") return;\nSPIRV_Cross_Output vset[2];\nfor (uint seg = 0; seg < " +
@@ -1404,7 +1683,7 @@ float3 ndc0 = ha.xyz * inv_w0, ndc1 = hb.xyz * inv_w1;
     if (viewport_index.empty()) {
         result->hlsl += "uint vp_idx = 0;\n";
     } else {
-        result->hlsl += "uint vp_idx = uint(vset[0]." + viewport_index + ");\n";
+        result->hlsl += "uint vp_idx = uint(" + provoking_field(viewport_index) + ");\n";
     }
     result->hlsl += "if(vp_idx>=16) continue; float2 vp = float2(vp_dim[vp_idx * 2], vp_dim[vp_idx "
                     "* 2 + 1]); if(!(vp.x>0 && vp.y>0)) continue;\n";
@@ -1424,8 +1703,10 @@ float3 ndc0 = ha.xyz * inv_w0, ndc1 = hb.xyz * inv_w1;
         " = tsel==0 ? ha : tsel==1 ? hb : float4(pos_ndc * w, lerp(ndc0.z,ndc1.z,tsel) * w,w);\n"
         "dash[corner]." +
         position + ".xy += pdir * w;\n";
-    const auto body = vertex.hlsl.find('{', first);
-    std::istringstream members(vertex.hlsl.substr(body + 1, last - body - 1));
+    if (remapped)
+        emit_body += "dash[corner].shadLinePrimitive = primitive;\n";
+    const auto body = output_interface.find('{', first);
+    std::istringstream members(output_interface.substr(body + 1, last - body - 1));
     for (std::string member; std::getline(members, member, ';');) {
         std::istringstream declaration(member);
         std::string type, name, colon, semantic;
@@ -1446,9 +1727,11 @@ float3 ndc0 = ha.xyz * inv_w0, ndc1 = hb.xyz * inv_w1;
         if (semantic == "SV_Position") {
             continue;
         }
-        if (flat || (type != "float" && type != "float2" && type != "float3" && type != "float4")) {
-            emit_body +=
-                "dash[corner]." + name + " = " + (wire ? "input[0]." : "vset[0].") + name + ";\n";
+        if (IsRasterIndex(semantic) || flat ||
+            (type != "float" && type != "float2" && type != "float3" && type != "float4")) {
+            const auto value =
+                wire || IsRasterIndex(semantic) ? provoking_field(name) : "vset[0]." + name;
+            emit_body += "dash[corner]." + name + " = " + value + ";\n";
         } else {
             const auto a = "vset[0]." + name;
             const auto b = "vset[1]." + name;
@@ -1463,8 +1746,14 @@ float3 ndc0 = ha.xyz * inv_w0, ndc1 = hb.xyz * inv_w1;
                          ";\n";
         }
     }
-    emit_body += "}\nstream.Append(dash[0]); stream.Append(dash[1]); stream.Append(dash[3]); "
-                 "stream.Append(dash[2]); stream.RestartStrip();\n";
+    emit_body += "}\n";
+    // The default dash strip is clockwise in clip XY. Swap each endpoint pair
+    // when the source triangle is counter-clockwise so fragment facing agrees.
+    if (wire)
+        emit_body += "if (det > 0.0) { stream.Append(dash[1]); stream.Append(dash[0]); "
+                     "stream.Append(dash[2]); stream.Append(dash[3]); } else ";
+    emit_body += "{ stream.Append(dash[0]); stream.Append(dash[1]); stream.Append(dash[3]); "
+                 "stream.Append(dash[2]); } stream.RestartStrip();\n";
     if (stipple) {
         result->hlsl +=
             "const float bit_len = " +
@@ -1516,11 +1805,13 @@ float3 ndc0 = ha.xyz * inv_w0, ndc1 = hb.xyz * inv_w1;
     cache.emplace(std::move(key), result);
     return result;
 }
-std::shared_ptr<const ShaderBinary> ShaderCache::CompileLogicOp(
+std::shared_ptr<const ShaderBinary> ShaderCache::CompilePackedColorOutput(
     const ShaderBinary& fragment, const std::array<DXGI_FORMAT, 8>& formats,
-    const std::array<u32, 8>& masks) {
-    std::vector<u32> key{0x4c4f4749};
+    const std::array<u32, 8>& masks, const std::array<LogicOpPackedFormat, 8>& packed_formats) {
+    std::vector<u32> key{0x50434f55};
     for (const auto format : formats)
+        key.push_back(u32(format));
+    for (const auto format : packed_formats)
         key.push_back(u32(format));
     key.insert(key.end(), masks.begin(), masks.end());
     key.push_back(u32(fragment.dxil.size()));
@@ -1542,13 +1833,22 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
     uint shift = 23u - mantissa;
     return ((word + ((1u << (shift - 1u)) - 1u) + ((word >> shift) & 1u)) >> shift) - (112u << mantissa);
 }
+uint LogicA2Snorm(float v, uint bits) {
+    if (isnan(v)) return 0u;
+    uint maximum = (1u << (bits - 1u)) - 1u;
+    precise float scaled = abs(clamp(v, -1.0, 1.0)) * float(maximum);
+    precise float magnitude = floor(scaled + 0.5);
+    int signed_value = int(magnitude);
+    if (v < 0.0) signed_value = -signed_value;
+    return asuint(signed_value) & ((1u << bits) - 1u);
+}
 )";
     const std::regex declaration(
         R"(((?:float|uint|int)[1-4]?)\s+(\w+)\s*:\s*SV_Target([0-7])\s*;)");
     const auto start = result->hlsl.find("struct SPIRV_Cross_Output");
     const auto end = result->hlsl.find("};", start);
     if (start == std::string::npos || end == std::string::npos)
-        throw std::runtime_error("Logic operation requires fragment output structure");
+        throw std::runtime_error("Packed color output requires a fragment output structure");
     std::string structure = result->hlsl.substr(start, end + 2 - start);
     const std::string original = structure;
     for (std::sregex_iterator it(original.begin(), original.end(), declaration), last; it != last;
@@ -1557,11 +1857,13 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
         const u32 slot = u32(match[3].str()[0] - '0');
         if (formats[slot] == DXGI_FORMAT_UNKNOWN)
             continue;
-        const auto format = GetLogicOpFormat(formats[slot]);
+        const auto format = GetLogicOpFormat(formats[slot], packed_formats[slot]);
         const auto name = match[2].str();
         const auto type = match[1].str();
         const u32 count = std::isdigit(type.back()) ? u32(type.back() - '0') : 1;
         const auto base_type = type.substr(0, type.size() - (std::isdigit(type.back()) ? 1 : 0));
+        if (packed_formats[slot] == LogicOpPackedFormat::A2B10G10R10Snorm && base_type != "float")
+            throw std::runtime_error("A2B10G10R10 SNORM output requires floating-point exports");
         const std::string function = "LogicPack" + std::to_string(slot);
         helpers += "uint4 " + function + "(" + base_type + "4 v) { uint4 r = 0;\n";
         u32 packed_component = 0;
@@ -1589,6 +1891,8 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
                                    : "f32tof16(clamp(" + value + ", -65504.0, 65504.0))";
             else if (format.encoding == Encoding::UnsignedFloat)
                 value = "LogicUnsignedFloat(" + value + ", " + std::to_string(bits - 5) + "u)";
+            else if (packed_formats[slot] == LogicOpPackedFormat::A2B10G10R10Snorm)
+                value = "LogicA2Snorm(" + component + ", " + std::to_string(bits) + "u)";
             else if (format.encoding == Encoding::Snorm) {
                 const auto maximum = std::to_string((1u << (bits - 1)) - 1) + ".0";
                 value = "(asuint(int(sign(" + value + ") * floor(abs(clamp(" + value +
@@ -1623,7 +1927,7 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
             assigned = true;
         }
         if (!assigned)
-            throw std::runtime_error("Missing logic operation color export assignment");
+            throw std::runtime_error("Missing packed color output assignment");
         rewritten += result->hlsl.substr(previous);
         result->hlsl = std::move(rewritten);
     }
@@ -1633,7 +1937,7 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
     CompileHlsl(*result, Shader::SwStage::Fragment);
     const auto bytes = key.size() * sizeof(u32) + result->hlsl.size() + result->dxil.size();
     if (bytes > 64 * 1024 * 1024)
-        throw std::runtime_error("Logic operation shader exceeds cache budget");
+        throw std::runtime_error("Packed color output shader exceeds cache budget");
     while (!cache.empty() && (cache.size() >= 512 || cache_bytes + bytes > 64 * 1024 * 1024)) {
         const auto& oldest = *cache.begin();
         cache_bytes -= oldest.first.size() * sizeof(u32) + oldest.second->dxil.size() +
@@ -1646,7 +1950,7 @@ uint LogicUnsignedFloat(float v, uint mantissa) {
 }
 std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
     const ShaderBinary& vertex, const Shader::HwFragmentRuntimeInfo& fragment, bool flat_last,
-    RectangleMode mode, bool transform_viewport) {
+    RectangleMode mode, bool transform_viewport, bool route_raster_indices) {
     const bool points = mode == RectangleMode::Points;
     const bool quads = mode == RectangleMode::QuadFill || mode == RectangleMode::QuadStripFill;
     const bool quad_strip = mode == RectangleMode::QuadStripFill;
@@ -1705,28 +2009,36 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
         std::string type, name, colon, semantic;
         if (!(declaration >> type))
             continue;
+        const bool explicit_flat = type == "nointerpolation";
+        if (explicit_flat)
+            declaration >> type;
         const bool integer = type == "uint" || type == "uint2" || type == "uint3" ||
                              type == "uint4" || type == "int" || type == "int2" || type == "int3" ||
                              type == "int4";
         if (!(declaration >> name >> colon >> semantic) || colon != ":" ||
-            (!quads && name.find('[') != std::string::npos) ||
+            ((!quads || route_raster_indices) && name.find('[') != std::string::npos) ||
             (type != "float" && type != "float2" && type != "float3" && type != "float4" &&
-             !(quads && integer)))
-            throw std::runtime_error(
-                "D3D12 RectList cannot lower array or non-float vertex outputs");
+             !integer))
+            throw std::runtime_error("D3D12 rectangle/quad has an unsupported vertex output");
+        const bool raster_index = IsRasterIndex(semantic);
+        if (raster_index && (!route_raster_indices || type != "uint"))
+            throw std::runtime_error("D3D12 rectangle/quad requires scalar raster-index routing");
+        if (integer && !quads && !raster_index && !semantic.starts_with("TEXCOORD"))
+            throw std::runtime_error("D3D12 RectList cannot lower this integer system value");
         if (quads) {
             name = name.substr(0, name.find('['));
             quad_fields += "expanded." + name + " = v[i]." + name + ";\n";
         }
-        bool flat = quads && integer;
+        bool flat = integer || explicit_flat;
         for (u32 i = 0; i < fragment.num_inputs; ++i) {
             const auto& input = fragment.inputs[i];
             flat |= input.is_flat && semantic == "TEXCOORD" + std::to_string(input.param_index);
         }
         if (flat) {
-            result->hlsl += "for(uint i=0;i<4;++i) v[i]." + name + " = input[" +
-                            std::string(flat_last ? (quads && !quad_strip ? "3" : "2") : "0") +
-                            "]." + name + ";\n";
+            result->hlsl +=
+                "for(uint i=0;i<4;++i) v[i]." + name + " = input[" +
+                std::string(flat_last && !raster_index ? (quads && !quad_strip ? "3" : "2") : "0") +
+                "]." + name + ";\n";
         } else if (!quads) {
             result->hlsl += "v[3]." + name + " = input[0]." + name + " * weight.x + input[1]." +
                             name + " * weight.y + input[2]." + name + " * weight.z;\n";
@@ -1752,6 +2064,11 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
     } else {
         result->hlsl += "for(uint i=0;i<4;++i) stream.Append(v[i]); stream.RestartStrip();\n}\n";
     }
+    if (route_raster_indices) {
+        RemapGeometryReplayInput(result->hlsl, true);
+        if (result->hlsl.find("Capture_Output captured[") == std::string::npos)
+            throw std::runtime_error("D3D12 rectangle/quad raster-index input was not remapped");
+    }
     std::vector<u32> key{UINT32_MAX};
     for (const unsigned char character : result->hlsl)
         key.push_back(character);
@@ -1768,138 +2085,6 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
     cache_bytes += bytes;
     cache.emplace(std::move(key), result);
     return result;
-}
-void ShaderCache::CompileNativeSpirv(std::span<const u32> words, ShaderBinary& binary,
-                                     Shader::SwStage stage, bool flip_y,
-                                     const TessellationLink* link, std::span<const u32> peer,
-                                     bool flip_x) {
-    static const CompilerModule module{L"spirv_to_dxil.dll"};
-    static const CompilerModule validator_module{L"dxil.dll"};
-    const auto config_size = module.Function<decltype(&spirv_to_dxil_get_runtime_conf_size)>(
-        "spirv_to_dxil_get_runtime_conf_size");
-    if (config_size() != sizeof(dxil_spirv_runtime_conf))
-        throw std::runtime_error("Native shader compiler ABI mismatch");
-    const auto compile = module.Function<decltype(&spirv_to_dxil)>("spirv_to_dxil");
-    const auto release = module.Function<decltype(&spirv_to_dxil_free)>("spirv_to_dxil_free");
-    const auto remap_module = [](std::span<const u32> input, Shader::SwStage model) {
-        if (input.size() < 5 || input[0] != spv::MagicNumber || input.size() > 4 * 1024 * 1024)
-            throw std::runtime_error("Invalid tessellation peer module");
-        std::vector<u32> remapped(input.begin(), input.end());
-        const spirv_cross::Compiler reflection{input.data(), input.size()};
-        const auto buffers = reflection.get_shader_resources().storage_buffers;
-        for (size_t offset = 5; offset < remapped.size();) {
-            const u32 length = remapped[offset] >> 16;
-            if (!length || length > remapped.size() - offset)
-                throw std::runtime_error("Invalid tessellation peer instruction");
-            if ((remapped[offset] & 0xffff) == spv::OpDecorate && length == 4 &&
-                remapped[offset + 2] == spv::DecorationDescriptorSet)
-                remapped[offset + 3] = static_cast<u32>(model) + 1;
-            if ((remapped[offset] & 0xffff) == spv::OpDecorate && length == 3 &&
-                remapped[offset + 2] == spv::DecorationNonWritable &&
-                std::ranges::any_of(buffers, [&](const auto& resource) {
-                    return resource.id == remapped[offset + 1];
-                }))
-                std::fill_n(remapped.begin() + offset, length, (1u << 16) | spv::OpNop);
-            offset += length;
-        }
-        return remapped;
-    };
-    auto remapped = remap_module(words, stage);
-    std::vector<u32> remapped_peer;
-    if (link)
-        remapped_peer = remap_module(peer, stage == Shader::SwStage::TessellationControl
-                                               ? Shader::SwStage::TessellationEval
-                                               : Shader::SwStage::TessellationControl);
-    dxil_spirv_runtime_conf config{};
-    config.fixed_point_size = true;
-    config.push_constant_cbv = {0, 0};
-    config.runtime_data_cbv = {0, 4};
-    config.shader_model_max =
-        shader_model >= D3D_SHADER_MODEL_6_6 ? SHADER_MODEL_6_6 : SHADER_MODEL_6_4;
-    config.declared_read_only_images_as_srvs = false;
-    config.preserve_generic_io_location_count = 32;
-    if (link) {
-        config.link_tessellation = true;
-        config.tessellation_peer_words = remapped_peer.data();
-        config.tessellation_peer_word_count = remapped_peer.size();
-        switch (link->type) {
-        case AmdGpu::TessellationType::Triangle:
-            config.tessellation_domain = 1;
-            break;
-        case AmdGpu::TessellationType::Quad:
-            config.tessellation_domain = 2;
-            break;
-        case AmdGpu::TessellationType::Isoline:
-            config.tessellation_domain = 3;
-            break;
-        default:
-            throw std::runtime_error("Invalid native tessellation domain");
-        }
-        switch (link->partitioning) {
-        case AmdGpu::TessellationPartitioning::Integer:
-        case AmdGpu::TessellationPartitioning::Pow2:
-            config.tessellation_spacing = 1;
-            break;
-        case AmdGpu::TessellationPartitioning::FracOdd:
-            config.tessellation_spacing = 2;
-            break;
-        case AmdGpu::TessellationPartitioning::FracEven:
-            config.tessellation_spacing = 3;
-            break;
-        default:
-            throw std::runtime_error("Invalid native tessellation partitioning");
-        }
-        config.tessellation_input_control_points = link->input_control_points;
-        config.tessellation_output_control_points = link->output_control_points;
-        config.tessellation_ccw = link->topology == AmdGpu::TessellationTopology::TriangleCcw;
-        config.tessellation_point_mode = link->topology == AmdGpu::TessellationTopology::Point;
-    }
-    config.yz_flip.mode = flip_y ? DXIL_SPIRV_Y_FLIP_UNCONDITIONAL : DXIL_SPIRV_YZ_FLIP_NONE;
-    if (flip_x)
-        config.yz_flip.mode = static_cast<enum dxil_spirv_yz_flip_mode>(
-            config.yz_flip.mode | DXIL_SPIRV_X_FLIP_UNCONDITIONAL);
-    dxil_spirv_debug_options debug{};
-    std::string messages;
-    dxil_spirv_logger logger{};
-    logger.priv = &messages;
-    logger.log = [](void* context, const char* message) {
-        static_cast<std::string*>(context)->append(message);
-    };
-    dxil_spirv_object output{};
-    const auto free_output = [&](dxil_spirv_object* object) { release(object); };
-    std::unique_ptr<dxil_spirv_object, decltype(free_output)> owner{&output, free_output};
-    const auto model = stage == Shader::SwStage::Geometry ? DXIL_SPIRV_SHADER_GEOMETRY
-                       : stage == Shader::SwStage::TessellationControl
-                           ? DXIL_SPIRV_SHADER_TESS_CTRL
-                           : DXIL_SPIRV_SHADER_TESS_EVAL;
-    const auto validator_version =
-        shader_model >= D3D_SHADER_MODEL_6_6 ? DXIL_VALIDATOR_1_6 : DXIL_VALIDATOR_1_4;
-    if (!compile(remapped.data(), remapped.size(), nullptr, 0, model, "main", validator_version,
-                 &debug, &config, &logger, &output))
-        throw std::runtime_error("Native SPIR-V compilation failed: " + messages);
-    if (output.metadata.requires_runtime_data || output.metadata.lowered_large_points ||
-        !output.binary.buffer || !output.binary.size)
-        throw std::runtime_error("Native SPIR-V shader requires unsupported runtime data");
-    const auto create = validator_module.Function<DxcCreateInstanceProc>("DxcCreateInstance");
-    Microsoft::WRL::ComPtr<IDxcValidator> validator;
-    winrt::check_hresult(create(CLSID_DxcValidator, IID_PPV_ARGS(&validator)));
-    Microsoft::WRL::ComPtr<IDxcBlobEncoding> blob;
-    winrt::check_hresult(utils->CreateBlob(output.binary.buffer, output.binary.size, 0, &blob));
-    Microsoft::WRL::ComPtr<IDxcOperationResult> validation;
-    winrt::check_hresult(
-        validator->Validate(blob.Get(), DxcValidatorFlags_InPlaceEdit, &validation));
-    HRESULT status;
-    winrt::check_hresult(validation->GetStatus(&status));
-    if (FAILED(status)) {
-        Microsoft::WRL::ComPtr<IDxcBlobEncoding> errors;
-        validation->GetErrorBuffer(&errors);
-        throw std::runtime_error(
-            errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()),
-                                 errors->GetBufferSize())
-                   : "Native SPIR-V DXIL validation failed");
-    }
-    const auto* first = static_cast<const u8*>(blob->GetBufferPointer());
-    binary.dxil.assign(first, first + blob->GetBufferSize());
 }
 std::vector<ShaderCache::StageOutput> ShaderCache::StageOutputs(const ShaderBinary& binary) {
     DxcBuffer buffer{binary.dxil.data(), binary.dxil.size(), 0};
@@ -1957,6 +2142,235 @@ std::string ShaderCache::OutputInterface(const ShaderBinary& binary) {
     }
     return result + "};\n";
 }
+std::string ShaderCache::GeometryReplayInterface(const ShaderBinary& binary) {
+    auto result = OutputInterface(binary);
+    for (const auto& [semantic, replacement] : GeometryReplaySemantics)
+        if (const auto offset = result.find(semantic); offset != std::string::npos)
+            result.replace(offset, semantic.size(), replacement);
+    return result;
+}
+std::shared_ptr<const ShaderBinary>
+ShaderCache::RemapRasterIndexProducer(const ShaderBinary& source, Shader::SwStage stage) {
+    if (stage != Shader::SwStage::Vertex && stage != Shader::SwStage::TessellationEval)
+        throw std::runtime_error("Raster index routing requires a vertex or domain shader");
+    const auto fields = StageOutputs(source);
+    if (std::ranges::none_of(fields,
+                             [](const auto& field) { return IsRasterIndex(field.semantic); }))
+        return {};
+
+    // Never rewrite patch-constant or control-point inputs on the linked domain shader.
+    auto producer = source.hlsl;
+    constexpr std::string_view output_struct = "struct SPIRV_Cross_Output";
+    const auto output_start = producer.find(output_struct);
+    if (output_start == std::string::npos)
+        throw std::runtime_error("Raster index routing requires a raster output interface");
+    const auto brace = producer.find_first_not_of(" \t\r\n", output_start + output_struct.size());
+    if (brace == std::string::npos || producer[brace] != '{')
+        throw std::runtime_error("Invalid raster output declaration");
+    const auto output_end = producer.find("};", brace);
+    if (output_end == std::string::npos)
+        throw std::runtime_error("Invalid raster output interface for raster index routing");
+    auto declaration = producer.substr(output_start, output_end + 2 - output_start);
+    for (const auto& [semantic, replacement] : GeometryReplaySemantics) {
+        if (!IsRasterIndex(semantic))
+            continue;
+        const auto reflected = std::ranges::find_if(
+            fields, [&](const auto& field) { return field.semantic == semantic; });
+        if (reflected == fields.end())
+            continue;
+        const auto tag = ": " + std::string(semantic) + ";";
+        const auto local = declaration.find(tag);
+        if (local == std::string::npos || reflected->index != 0 || !reflected->integer ||
+            reflected->components != 1)
+            throw std::runtime_error("Invalid raster index output");
+        declaration.replace(local + 2, semantic.size(), replacement);
+    }
+    producer.replace(output_start, output_end + 2 - output_start, declaration);
+    return CompileHelperHlsl(producer, stage);
+}
+std::vector<u32> ShaderCache::LinkRasterIndexOutputs(std::span<const StageOutput> fields,
+                                                     const ShaderBinary& remapped) {
+    const auto inputs = StageOutputs(remapped);
+    if (inputs.size() != fields.size())
+        throw std::runtime_error("Raster index routing changed the number of raster outputs");
+    std::vector<u32> mapping;
+    mapping.reserve(fields.size());
+    for (const auto& field : fields) {
+        std::string_view semantic = field.semantic;
+        for (const auto& [original, replacement] : GeometryReplaySemantics) {
+            if (IsRasterIndex(original) && original == semantic)
+                semantic = replacement;
+        }
+        // DXC can change signature ordering when system values become varyings.
+        const auto match = std::ranges::find_if(inputs, [&](const auto& in) {
+            return in.index == field.index &&
+                   std::ranges::equal(in.semantic, semantic, [](unsigned char a, unsigned char b) {
+                       return std::tolower(a) == std::tolower(b);
+                   });
+        });
+        if (match == inputs.end() || match->components != field.components ||
+            match->integer != field.integer || match->signed_integer != field.signed_integer)
+            throw std::runtime_error("Raster index routing changed a raster output type");
+        mapping.push_back(static_cast<u32>(match - inputs.begin()));
+    }
+    return mapping;
+}
+ShaderCache::RasterIndexShaders
+ShaderCache::CompileRasterIndexRouting(const ShaderBinary& source, Shader::SwStage stage,
+                                       AmdGpu::GsOutputPrimitiveType primitive, bool adjacency) {
+    const auto remapped = RemapRasterIndexProducer(source, stage);
+    if (!remapped)
+        return {};
+    const auto fields = StageOutputs(source);
+    const auto mapping = LinkRasterIndexOutputs(fields, *remapped);
+    auto output = OutputInterface(source);
+    constexpr std::string_view interface_name = "SPIRV_Cross_Output";
+    output.replace(output.find(interface_name), interface_name.size(), "Raster_Output");
+    if (!SemanticMember(output, "Raster_Output", "SV_PrimitiveID").empty())
+        throw std::runtime_error("Raster index routing requires native primitive numbering");
+    output.insert(output.find("};"), "uint shadPrimitive : SV_PrimitiveID;\n");
+
+    const u32 count = primitive == AmdGpu::GsOutputPrimitiveType::PointList       ? 1
+                      : primitive == AmdGpu::GsOutputPrimitiveType::LineStrip     ? 2
+                      : primitive == AmdGpu::GsOutputPrimitiveType::TriangleStrip ? 3
+                                                                                  : 0;
+    if (!count || (adjacency && (count == 1 || stage != Shader::SwStage::Vertex)))
+        throw std::runtime_error("Invalid input topology for raster index routing");
+    const auto input = OutputInterface(*remapped);
+    const std::string vertices = std::to_string(count);
+    const char* topology = count == 1   ? "point"
+                           : count == 2 ? (adjacency ? "lineadj" : "line")
+                                        : (adjacency ? "triangleadj" : "triangle");
+    // The IA supplies the primitive in winding order starting with its leading
+    // vertex, including odd triangles and native restart. Do not compute strip
+    // parity from PrimitiveID: it counts across cuts. Ignore adjacent vertices.
+    const u32 input_count = adjacency ? count * 2 : count;
+    const char* leading = adjacency && count == 2 ? "1" : "0";
+    const char* vertex_index = !adjacency ? "i" : count == 2 ? "i+1" : "2*i";
+    std::string hlsl = input + output + "[maxvertexcount(" + vertices + ")] void main(" + topology +
+                       " SPIRV_Cross_Output input[" + std::to_string(input_count) +
+                       "], uint primitive : SV_PrimitiveID, inout " +
+                       (count == 1   ? "PointStream"
+                        : count == 2 ? "LineStream"
+                                     : "TriangleStream") +
+                       "<Raster_Output> stream) { for (uint i=0;i<" + vertices +
+                       ";++i) { Raster_Output value;\n";
+    for (u32 i = 0; i < fields.size(); ++i)
+        hlsl += "value.p" + std::to_string(i) + " = input[" +
+                (IsRasterIndex(fields[i].semantic) ? leading : vertex_index) + "].p" +
+                std::to_string(mapping[i]) + ";\n";
+    hlsl += "value.shadPrimitive = primitive; stream.Append(value); } }\n";
+    // With tessellation this is the patch ID; otherwise it is the IA's primitive ID.
+    return {remapped, CompileHelperHlsl(hlsl, Shader::SwStage::Geometry)};
+}
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompilePrimitiveCapture(const ShaderBinary& source,
+                                     AmdGpu::GsOutputPrimitiveType primitive) {
+    const u32 vertices = primitive == AmdGpu::GsOutputPrimitiveType::PointList       ? 1
+                         : primitive == AmdGpu::GsOutputPrimitiveType::LineStrip     ? 2
+                         : primitive == AmdGpu::GsOutputPrimitiveType::TriangleStrip ? 3
+                                                                                     : 0;
+    if (!vertices)
+        throw std::runtime_error("Invalid primitive capture topology");
+    const auto input = OutputInterface(source);
+    if (!SemanticMember(input, "SPIRV_Cross_Output", "SV_PrimitiveID").empty())
+        throw std::runtime_error("Primitive capture requires a producer without PrimitiveID");
+    auto output = input;
+    output.replace(output.find("SPIRV_Cross_Output"), 18, "Capture_Output");
+    output.insert(output.find("};"), "uint capture_primitive : SV_PrimitiveID;\n");
+    std::string hlsl = input + output + "[maxvertexcount(" + std::to_string(vertices) +
+                       ")] void main(" +
+                       (vertices == 1   ? "point"
+                        : vertices == 2 ? "line"
+                                        : "triangle") +
+                       " SPIRV_Cross_Output input[" + std::to_string(vertices) +
+                       "], uint primitive : SV_PrimitiveID, inout " +
+                       (vertices == 1   ? "PointStream"
+                        : vertices == 2 ? "LineStream"
+                                        : "TriangleStream") +
+                       "<Capture_Output> stream) { for (uint i=0;i<" + std::to_string(vertices) +
+                       ";++i) { Capture_Output value;\n";
+    const auto fields = StageOutputs(source);
+    for (u32 field = 0; field < fields.size(); ++field)
+        hlsl += "value.p" + std::to_string(field) + " = input[i].p" + std::to_string(field) + ";\n";
+    hlsl += "value.capture_primitive = primitive; stream.Append(value); } }\n";
+    return CompileHelperHlsl(hlsl, Shader::SwStage::Geometry);
+}
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompileGeometryReplay(const ShaderBinary& source,
+                                   AmdGpu::GsOutputPrimitiveType primitive) {
+    const u32 vertices = primitive == AmdGpu::GsOutputPrimitiveType::PointList       ? 1
+                         : primitive == AmdGpu::GsOutputPrimitiveType::LineStrip     ? 2
+                         : primitive == AmdGpu::GsOutputPrimitiveType::TriangleStrip ? 3
+                                                                                     : 0;
+    if (!vertices)
+        throw std::runtime_error("Invalid geometry replay topology");
+    std::string hlsl = "#define SHAD_GEOMETRY_REPLAY_INPUT 1\n" + OutputInterface(source) +
+                       "[maxvertexcount(" + std::to_string(vertices) + ")] void main(" +
+                       (vertices == 1   ? "point"
+                        : vertices == 2 ? "line"
+                                        : "triangle") +
+                       " SPIRV_Cross_Output input[" + std::to_string(vertices) + "], inout " +
+                       (vertices == 1   ? "PointStream"
+                        : vertices == 2 ? "LineStream"
+                                        : "TriangleStream") +
+                       "<SPIRV_Cross_Output> stream) {\n";
+    for (u32 vertex = 0; vertex < vertices; ++vertex)
+        hlsl += "stream.Append(input[" + std::to_string(vertex) + "]);\n";
+    return CompileHelperHlsl(hlsl + "}\n", Shader::SwStage::Geometry);
+}
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompileFragmentInterface(std::shared_ptr<const ShaderBinary> fragment,
+                                      const ShaderBinary& producer) {
+    const auto& source = fragment->hlsl;
+    const auto first = source.find("struct SPIRV_Cross_Input");
+    if (first == std::string::npos ||
+        SemanticMember(source, "SPIRV_Cross_Input", "SV_PrimitiveID").empty())
+        return fragment;
+    const auto fields = StageOutputs(producer);
+    const auto primitive = std::ranges::find_if(
+        fields, [](const auto& field) { return field.semantic == "SV_PrimitiveID"; });
+    if (primitive == fields.end())
+        return fragment;
+    std::string padding;
+    for (auto field = fields.begin(); field != primitive; ++field) {
+        const auto semantic = field->semantic.starts_with("SV_") && !field->index
+                                  ? field->semantic
+                                  : field->semantic + std::to_string(field->index);
+        if (!SemanticMember(source, "SPIRV_Cross_Input", semantic).empty() ||
+            (!field->index &&
+             !SemanticMember(source, "SPIRV_Cross_Input", field->semantic).empty()))
+            continue;
+        padding += std::string(field->integer ? "nointerpolation " : "") +
+                   (field->integer ? field->signed_integer ? "int" : "uint" : "float");
+        if (field->components > 1)
+            padding += std::to_string(field->components);
+        auto name = "shadLink" + std::to_string(field - fields.begin());
+        while (source.find(name) != std::string::npos)
+            name += "_";
+        padding += " " + name + " : " + semantic + ";\n";
+    }
+    if (padding.empty())
+        return fragment;
+    auto result = std::make_shared<ShaderBinary>(*fragment);
+    const auto brace = source.find('{', first);
+    const auto semantic = source.find("SV_PrimitiveID", brace);
+    const auto previous = source.rfind(';', semantic);
+    result->hlsl.insert(previous != std::string::npos && previous > brace ? previous + 1
+                                                                          : brace + 1,
+                        "\n" + padding);
+    std::vector<u32> key{UINT32_MAX - 7, u32(shader_model), u32(result->bindings.size())};
+    for (const auto& binding : result->bindings)
+        key.insert(key.end(), {u32(binding.kind), u32(binding.type), binding.binding, binding.space,
+                               binding.count});
+    for (const unsigned char character : result->hlsl)
+        key.push_back(character);
+    if (const auto found = cache.find(key); found != cache.end())
+        return found->second;
+    CompileHlsl(*result, Shader::SwStage::Fragment);
+    Remember(std::move(key), result);
+    return result;
+}
 std::shared_ptr<const ShaderBinary> ShaderCache::CompileHelperHlsl(const std::string& hlsl,
                                                                    Shader::SwStage stage) {
     std::vector<u32> key{UINT32_MAX - 5, u32(stage), u32(shader_model)};
@@ -1976,7 +2390,7 @@ void ShaderCache::CompileHlsl(ShaderBinary& result, Shader::SwStage stage) {
     else if (stage == Shader::SwStage::Fragment)
         AlignSemanticRows(result.hlsl, "SPIRV_Cross_Input", true);
     if (stage == Shader::SwStage::Geometry)
-        RemapGeometryPrimitiveInput(result.hlsl);
+        RemapGeometryReplayInput(result.hlsl);
     std::vector<std::wstring> arguments;
     if (result.hlsl.find("#define SHAD_FP32_DENORM_PRESERVE 1") != std::string::npos)
         arguments = {L"-denorm", L"preserve"};
@@ -1985,8 +2399,9 @@ void ShaderCache::CompileHlsl(ShaderBinary& result, Shader::SwStage stage) {
     result.dxil = CompileHlslRaw(result.hlsl, Target(stage, shader_model), arguments)->dxil;
 }
 
-std::shared_ptr<const ShaderBinary> ShaderCache::CompileHlslRaw(
-    const std::string& hlsl, std::wstring_view target, std::span<const std::wstring> defines) {
+std::shared_ptr<const ShaderBinary>
+ShaderCache::CompileHlslRaw(const std::string& hlsl, std::wstring_view target,
+                            std::span<const std::wstring> defines) {
     std::wstring selected_target{target};
     if (selected_target.size() == 6 && selected_target[2] == L'_' && selected_target[3] == L'6' &&
         selected_target[4] == L'_' &&

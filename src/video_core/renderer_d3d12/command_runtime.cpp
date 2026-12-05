@@ -2,28 +2,38 @@
 #include "video_core/renderer_d3d12/command_runtime.h"
 #include "video_core/renderer_d3d12/image_buffer_alias.h"
 
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <stdexcept>
-#include <nlohmann/json.hpp>
-#include <winrt/base.h>
 #include "common/logging/log.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_d3d12/cmask_address.h"
 #include "video_core/renderer_d3d12/color_clear.h"
+#include "video_core/renderer_d3d12/format_views.h"
 #include "video_core/renderer_d3d12/logic_op_policy.h"
 #include "video_core/renderer_d3d12/profile.h"
 #include "video_core/renderer_d3d12/resource_bindings.h"
 #include "video_core/renderer_d3d12/temporal_jitter.h"
-#include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/texture_cache/cpu_tiling.h"
+#include "video_core/texture_cache/resolve_layer_policy.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <winrt/base.h>
 
 namespace D3D12 {
 namespace {
 Profile runtime_profile;
 std::atomic<u64> runtime_identity{1};
+
+// Legacy CMASK nibbles: low bits select the FMASK state; high bits the color state.
+constexpr u32 CmaskColorClear = 0;
+constexpr u32 CmaskColorWithZeroFmask = 0xC;
+constexpr u32 CmaskColorUncompressed = 0xF;
+
+constexpr u32 CmaskColorWithExplicitFmask(u32 coverage_log2) {
+    return CmaskColorWithZeroFmask | coverage_log2;
+}
 
 VideoCore::ImageInfo FmaskResolveLayout(const AmdGpu::ColorBuffer& buffer,
                                         const VideoCore::ImageInfo& source) {
@@ -219,34 +229,105 @@ void CommandRuntime::EndGpuTiming() {
     timestamp_recorded = true;
 }
 
-std::shared_ptr<VideoCore::ResidentFrame> CommandRuntime::CapturePresentation(
-    const VideoCore::ImageInfo& info) {
+std::shared_ptr<VideoCore::ResidentFrame>
+CommandRuntime::CapturePresentation(const VideoCore::ImageInfo& info) {
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
                               [&] { return std::unique_lock{mutex}; });
     ProfileScope capture{runtime_profile, "capture_resident"};
+    if (failed || image_mapping_count.load() || !info.guest_address || !info.guest_size ||
+        info.guest_address > UINT64_MAX - info.guest_size)
+        return {};
     MaintainMemory();
+    // VideoOut interprets these byte layouts directly. A tiled or converted frame
+    // needs image handling, even if a raw buffer overlaps its guest allocation.
+    const auto& guest_layout = info.mips_layout[0];
+    const u64 visible_row_bytes = u64(info.size.width) * (info.num_bits / 8);
+    const u64 guest_row_pitch = u64(guest_layout.pitch) * (info.num_bits / 8);
+    u64 raw_span{};
+    if (!info.props.is_tiled && !info.props.is_depth && !info.props.is_block &&
+        !info.props.is_volume && !info.alt_tile && !info.bank_swizzle &&
+        info.tile_mode == AmdGpu::TileMode::DisplayLinearAligned &&
+        info.array_mode == AmdGpu::ArrayMode::ArrayLinearAligned &&
+        info.type == AmdGpu::ImageType::Color2D && info.num_samples == 1 &&
+        info.resources.levels == 1 && info.resources.layers == 1 && info.size.depth == 1 &&
+        info.size.width && info.size.height && info.size.width <= 8192 &&
+        info.size.height <= 8192 && guest_layout.offset == 0 &&
+        guest_layout.height >= info.size.height && guest_layout.size == info.guest_size &&
+        guest_row_pitch >= visible_row_bytes &&
+        ((info.num_bits == 32 && (info.pixel_format == vk::Format::eR8G8B8A8Srgb ||
+                                  info.pixel_format == vk::Format::eA2B10G10R10UnormPack32)) ||
+         (info.num_bits == 64 && info.pixel_format == vk::Format::eR16G16B16A16Sfloat))) {
+        const u64 span = (info.size.height - 1) * guest_row_pitch + visible_row_bytes;
+        if (span <= guest_layout.size)
+            raw_span = span;
+    }
+    struct CaptureSource {
+        ImageCache::PresentationView texture;
+        ResourceCache::PresentationWrite raw;
+        bool HasWrittenImage() const { return texture.image && texture.image->written; }
+        bool Dirty() const { return raw.buffer || HasWrittenImage(); }
+        bool Conflicts() const {
+            return texture.conflicting_write || raw.conflicting_write ||
+                   (raw.buffer && HasWrittenImage());
+        }
+        bool Present() const { return raw.buffer || texture.image; }
+    };
+    const auto find_source = [&](CommandRuntime& owner, u64 copy_size) {
+        return CaptureSource{
+            owner.images.FindPresentation(info),
+            owner.resources.FindPresentationWrite(info.guest_address, info.guest_size, copy_size)};
+    };
     if (!contexts.empty()) {
         const ResourceCache::Range requested{info.guest_address, info.guest_size};
         DrainContexts({&requested, 1}, false);
-        for (auto& context : contexts)
-            if (context->images.FindPresentation(info)) {
-                context->CompleteContext();
-                return context->CapturePresentation(info);
+        const auto coordinator_source = find_source(*this, 0);
+        if (coordinator_source.Conflicts() || coordinator_source.Dirty())
+            return {};
+        CommandRuntime* owner{};
+        bool dirty_owner{};
+        for (auto& context : contexts) {
+            const auto candidate = find_source(*context, raw_span);
+            if (candidate.Conflicts() || (dirty_owner && candidate.Dirty()))
+                return {}; // No unambiguous GPU owner; use the guest-memory path.
+            if (candidate.Present() && (!owner || candidate.Dirty())) {
+                owner = context.get();
+                dirty_owner = candidate.Dirty();
             }
-        return {};
+        }
+        if (!owner)
+            return {};
+        owner->CompleteContext();
+        return owner->CapturePresentation(info);
     }
-    if (failed || image_mapping_count.load())
-        return {};
     BeginImages();
-    auto* image = images.FindPresentation(info);
-    if (!image)
+    const auto view = find_source(*this, raw_span);
+    if (!view.Present() || view.Conflicts())
         return {};
-    auto description = image->Native()->GetDesc();
+    auto* raw = view.raw.buffer;
+    D3D12_RESOURCE_DESC description{};
+    if (raw) {
+        // Get the same footprint the texture-backed path would expose to the
+        // presenter without creating an intermediate texture.
+        description.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        description.Width = info.size.width;
+        description.Height = info.size.height;
+        description.DepthOrArraySize = description.MipLevels = 1;
+        description.Format = ConvertImageFormat(info.pixel_format);
+        description.SampleDesc.Count = 1;
+        description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    } else {
+        description = view.texture.image->Native()->GetDesc();
+    }
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    u64 bytes{};
-    device.Device()->GetCopyableFootprints(&description, 0, 1, 0, &footprint, nullptr, nullptr,
-                                           &bytes);
-    if (bytes > 128ULL * 1024 * 1024)
+    u64 bytes{}, row_bytes{};
+    device.Device()->GetCopyableFootprints(&description, raw ? 0 : view.texture.subresource, 1, 0,
+                                           &footprint, nullptr, &row_bytes, &bytes);
+    const u32 row_pitch = footprint.Footprint.RowPitch;
+    if (!bytes || bytes > 128ULL * 1024 * 1024 || footprint.Offset != 0 ||
+        footprint.Footprint.Width != info.size.width ||
+        footprint.Footprint.Height != info.size.height || footprint.Footprint.Depth != 1 ||
+        row_bytes != visible_row_bytes || row_bytes > row_pitch ||
+        (info.size.height - 1) * u64(row_pitch) + row_bytes > bytes)
         return {};
     D3D12_RESOURCE_DESC buffer{};
     buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -273,18 +354,45 @@ std::shared_ptr<VideoCore::ResidentFrame> CommandRuntime::CapturePresentation(
     winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
     BeginGpuTiming();
     RecordingGuard recording{*this};
-    const auto previous = image->state;
-    images.Barrier(*image, commands.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
-    D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
-    source.pResource = image->Native();
-    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    destination.pResource = snapshot.Get();
-    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    destination.PlacedFootprint = footprint;
     if (runtime_profile.enabled)
         runtime_profile.Record("capture_copy_bytes", 128, 0, bytes);
-    commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-    images.Barrier(*image, commands.Get(), previous);
+    if (raw) {
+        const auto previous = raw->state;
+        resources.Barrier(*raw, commands.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (row_pitch == row_bytes && guest_row_pitch == row_bytes) {
+            commands->CopyBufferRegion(snapshot.Get(), 0, raw->native.Get(), view.raw.offset,
+                                       raw_span);
+        } else {
+            for (u32 y = 0; y < info.size.height; ++y) {
+                commands->CopyBufferRegion(snapshot.Get(), u64(y) * row_pitch, raw->native.Get(),
+                                           view.raw.offset + y * guest_row_pitch, row_bytes);
+            }
+        }
+        resources.Barrier(*raw, commands.Get(), previous);
+    } else {
+        auto& image = *view.texture.image;
+        const u32 subresource = view.texture.subresource;
+        const auto previous = image.state;
+        D3D12_RESOURCE_BARRIER source_barrier{};
+        source_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        source_barrier.Transition = {image.Native(), subresource, previous,
+                                     D3D12_RESOURCE_STATE_COPY_SOURCE};
+        if (previous != D3D12_RESOURCE_STATE_COPY_SOURCE)
+            commands->ResourceBarrier(1, &source_barrier);
+        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+        source.pResource = image.Native();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        source.SubresourceIndex = subresource;
+        destination.pResource = snapshot.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = footprint;
+        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        if (previous != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            source_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            source_barrier.Transition.StateAfter = previous;
+            commands->ResourceBarrier(1, &source_barrier);
+        }
+    }
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {snapshot.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -305,7 +413,7 @@ u32 CommandRuntime::StrmoutFilledSize() {
     }
     return strmout_filled;
 }
-u64 CommandRuntime::Flush() {
+u64 CommandRuntime::Flush(bool synchronize_guest) {
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
                               [&] { return std::unique_lock{mutex}; });
     if (failed)
@@ -314,9 +422,13 @@ u64 CommandRuntime::Flush() {
     DrainContexts();
     for (auto& context : contexts)
         if (!context->failed)
-            context->Flush();
-    SynchronizeBuffers({}, false, true);
-    SynchronizeImages({}, false, true);
+            context->Flush(synchronize_guest);
+    if (synchronize_guest || !image_watches) {
+        SynchronizeBuffers({}, false, true);
+        SynchronizeImages({}, false, true);
+    } else {
+        UpdateImageWatches();
+    }
     device.WaitForGpu();
     return device.LastSignaledValue();
 }
@@ -347,7 +459,8 @@ void CommandRuntime::Initialize(ResourceCache::Read read, ResourceCache::Write w
     LOG_INFO(Core, "[UWP stage] native driver pipeline disk cache: {}",
              persistent_pipelines.Enabled() ? "enabled" : "disabled");
     NativeTemporalJitter().Reset();
-    shaders.Initialize(device.Device(), &resources);
+    shaders.Initialize(device.Device(), &resources, D3D_SHADER_MODEL_6_6,
+                       device.AnisoFilterWithPointMipSupported());
     this->read = read;
     this->write = write;
     resources.Initialize(device, read, write, std::move(resolve), std::move(overlaps),
@@ -365,11 +478,11 @@ void CommandRuntime::Initialize(ResourceCache::Read read, ResourceCache::Write w
     sampler_descriptors.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
                                    MaxSamplerDescriptorCount, true);
     color_descriptors.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, false);
-    depth_descriptors.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, false);
+    depth_descriptors.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 3, false);
     static_cast<void>(resource_descriptors.Allocate(MaxResourceDescriptorCount));
     static_cast<void>(sampler_descriptors.Allocate(MaxSamplerDescriptorCount));
     static_cast<void>(color_descriptors.Allocate(8));
-    static_cast<void>(depth_descriptors.Allocate(2));
+    static_cast<void>(depth_descriptors.Allocate(3));
     if (std::getenv("GAME_PROFILE") &&
         SUCCEEDED(device.DirectQueue()->GetTimestampFrequency(&gpu_timing.frequency)) &&
         gpu_timing.frequency) {
@@ -419,9 +532,7 @@ struct CommandRuntime::ImageMappingAccess {
             }
         }
     }
-    ~ImageMappingAccess() {
-        --runtime.image_mapping_count;
-    }
+    ~ImageMappingAccess() { --runtime.image_mapping_count; }
 };
 void CommandRuntime::SetImageResidency(ImageWatches callback) {
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
@@ -457,9 +568,7 @@ void CommandRuntime::SynchronizeBuffers(std::span<const ResourceCache::Range> ra
             throw std::runtime_error("D3D12 buffer ownership must be resolved before recording");
         struct Scope {
             bool& value;
-            ~Scope() {
-                value = false;
-            }
+            ~Scope() { value = false; }
         } scope{synchronizing_images};
         synchronizing_images = true;
         std::vector<ResourceCache::Range> access;
@@ -520,9 +629,7 @@ void CommandRuntime::SynchronizeImages(std::span<const ResourceCache::Range> ran
     if (images.RequestDownloads(ranges, all)) {
         struct Scope {
             bool& value;
-            ~Scope() {
-                value = false;
-            }
+            ~Scope() { value = false; }
         } scope{synchronizing_images};
         synchronizing_images = true;
         std::vector<ResourceCache::Range> access;
@@ -593,6 +700,450 @@ std::shared_ptr<void> CommandRuntime::AcquireMemoryMappingAccess() {
     inputs.InvalidateMappings();
     return std::make_shared<ImageMappingAccess>(*this);
 }
+bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
+                                          ImageCache::Image& destination) {
+    const bool copy_primary = source.written;
+    const bool copy_stencil = source.stencil_written;
+    const bool same_depth_storage = source.info.props.is_depth && destination.info.props.is_depth;
+    if (failed || completion || buffer_commands_open || synchronizing_images || !acquire_memory ||
+        image_mapping_count.load() || (coordinator && coordinator->image_mapping_count.load()) ||
+        (!copy_primary && !copy_stencil) || (copy_stencil && !same_depth_storage) ||
+        destination.written || destination.stencil_written ||
+        source.Native() == destination.Native())
+        return false;
+    const ResourceCache::Range range{destination.info.guest_address, destination.info.guest_size};
+    const ResourceCache::Range stencil_range{destination.info.stencil_addr,
+                                             destination.info.stencil_size};
+    const std::array destination_ranges{range, stencil_range};
+    const auto active_ranges = std::span{destination_ranges}.first(destination.has_stencil ? 2 : 1);
+    const auto dirty_buffer = [&](const CommandRuntime& runtime) {
+        return std::ranges::any_of(active_ranges, [&](const auto& entry) {
+            return runtime.resources.HasPendingWrites(entry.address, entry.size);
+        });
+    };
+    const auto external_writer = [&](const CommandRuntime& runtime) {
+        return dirty_buffer(runtime) || std::ranges::any_of(active_ranges, [&](const auto& entry) {
+                   return runtime.images.HasPendingWrites(entry.address, entry.size);
+               });
+    };
+    if (dirty_buffer(*this) ||
+        std::ranges::any_of(active_ranges,
+                            [&](const auto& entry) {
+                                return resources.HasRepeatedBacking(entry.address, entry.size);
+                            }) ||
+        (source.info.guest_address != range.address &&
+         resources.HasRepeatedBacking(source.info.guest_address, source.info.guest_size)) ||
+        (source.has_stencil && source.info.stencil_addr != stencil_range.address &&
+         resources.HasRepeatedBacking(source.info.stencil_addr, source.info.stencil_size)) ||
+        (coordinator && (external_writer(*coordinator) ||
+                         std::ranges::any_of(coordinator->contexts, [&](const auto& peer) {
+                             return peer.get() != this && external_writer(*peer);
+                         }))))
+        return false;
+
+    const auto a = source.Native()->GetDesc();
+    const auto b = destination.Native()->GetDesc();
+    const bool a_volume = a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool b_volume = b.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    const bool mixed = a_volume != b_volume;
+    const bool same_color_storage =
+        !mixed && !source.info.props.is_depth && !destination.info.props.is_depth;
+    const bool color_to_msaa_depth = !source.info.props.is_depth &&
+                                     destination.info.props.is_depth && a.SampleDesc.Count == 1 &&
+                                     b.SampleDesc.Count > 1;
+    const bool msaa_depth_to_color = source.info.props.is_depth &&
+                                     !destination.info.props.is_depth && a.SampleDesc.Count > 1 &&
+                                     b.SampleDesc.Count == 1;
+    const bool shader_depth_alias = color_to_msaa_depth || msaa_depth_to_color;
+    if ((!a_volume && a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+        (!b_volume && b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+        a.Format == DXGI_FORMAT_UNKNOWN || b.Format == DXGI_FORMAT_UNKNOWN || a.Width != b.Width ||
+        a.Height != b.Height || !a.SampleDesc.Count ||
+        (!shader_depth_alias && (a.Format != b.Format || a.SampleDesc.Count != b.SampleDesc.Count ||
+                                 a.SampleDesc.Quality != b.SampleDesc.Quality)))
+        return false;
+    const bool multisampled = a.SampleDesc.Count > 1;
+    if (multisampled && !msaa_depth_to_color &&
+        ((!same_depth_storage && !same_color_storage) || !source.msaa || !destination.msaa ||
+         source.info.num_samples != a.SampleDesc.Count ||
+         destination.info.num_samples != b.SampleDesc.Count))
+        return false;
+
+    bool expand_color{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
+    u32 first_destination_layer{};
+    if (same_color_storage) {
+        if (multisampled &&
+            (a_volume || b_volume || a.MipLevels != 1 || b.MipLevels != 1 ||
+             source.info.meta_info.cmask_addr || destination.info.meta_info.cmask_addr ||
+             source.info.meta_info.fmask_addr || destination.info.meta_info.fmask_addr ||
+             source.info.meta_info.htile_addr || destination.info.meta_info.htile_addr ||
+             !(a.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+             !(b.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+             ((a.DepthOrArraySize != b.DepthOrArraySize) &&
+              (!source.sample_positions.empty() || !destination.sample_positions.empty()))))
+            return false;
+        if (source.has_stencil || destination.has_stencil ||
+            (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            (b.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || !a.MipLevels ||
+            a.MipLevels != source.info.resources.levels ||
+            b.MipLevels != destination.info.resources.levels || a.MipLevels > b.MipLevels ||
+            (a_volume && a.DepthOrArraySize != b.DepthOrArraySize))
+            return false;
+        if (!a_volume) {
+            if (a.DepthOrArraySize != source.native_layers ||
+                b.DepthOrArraySize != destination.native_layers ||
+                source.base_layer < destination.base_layer)
+                return false;
+            first_destination_layer = source.base_layer - destination.base_layer;
+            if (u64(first_destination_layer) + a.DepthOrArraySize > b.DepthOrArraySize)
+                return false;
+        }
+        D3D12_FEATURE_DATA_FORMAT_INFO format_info{a.Format};
+        if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format_info,
+                                                        sizeof(format_info))) ||
+            format_info.PlaneCount != 1)
+            return false;
+        expand_color = a.MipLevels != b.MipLevels || a.DepthOrArraySize != b.DepthOrArraySize;
+    } else if (same_depth_storage) {
+        if (mixed || a_volume || !source.has_depth || !destination.has_depth ||
+            source.has_stencil != destination.has_stencil ||
+            (copy_stencil && !source.has_stencil) || a.MipLevels != 1 || b.MipLevels != 1 ||
+            !(a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            !(b.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            a.DepthOrArraySize != source.native_layers ||
+            b.DepthOrArraySize != destination.native_layers ||
+            source.base_layer < destination.base_layer)
+            return false;
+        first_destination_layer = source.base_layer - destination.base_layer;
+        if (u64(first_destination_layer) + a.DepthOrArraySize > b.DepthOrArraySize ||
+            (destination.has_stencil &&
+             resources.Aliases(range.address, range.size, stencil_range.address,
+                               stencil_range.size)))
+            return false;
+        // One sample pattern is tracked for the whole resource. Do not merge
+        // depth layers with different or unknown custom patterns. Stencil
+        // alone may migrate; it has no depth pattern.
+        if (multisampled && copy_primary && a.DepthOrArraySize != b.DepthOrArraySize &&
+            (!source.sample_positions.empty() || !destination.sample_positions.empty()))
+            return false;
+    } else if (shader_depth_alias) {
+        const auto& depth = color_to_msaa_depth ? destination : source;
+        const auto& color = color_to_msaa_depth ? source : destination;
+        const auto& depth_desc = color_to_msaa_depth ? b : a;
+        const auto& color_desc = color_to_msaa_depth ? a : b;
+        const auto format = ConvertImageFormat(color.info.pixel_format);
+        const u32 samples = depth_desc.SampleDesc.Count;
+        if (mixed || a_volume || color.msaa || !depth.msaa || !depth.has_depth ||
+            source.has_stencil || destination.has_stencil || depth.promoted_depth ||
+            source.logic_op || destination.logic_op || !depth.sample_positions.empty() ||
+            color.info.num_samples != 1 || samples != depth.info.num_samples ||
+            a.SampleDesc.Quality || b.SampleDesc.Quality || a.MipLevels != 1 || b.MipLevels != 1 ||
+            a.DepthOrArraySize != b.DepthOrArraySize ||
+            a.DepthOrArraySize != source.native_layers ||
+            b.DepthOrArraySize != destination.native_layers ||
+            source.base_layer != destination.base_layer || (samples != 2 && samples != 4) ||
+            format != (samples == 2 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM) ||
+            depth_desc.Format != DXGI_FORMAT_R16_TYPELESS ||
+            !(depth_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            (color_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            ((color_to_msaa_depth ? color_desc.Flags : depth_desc.Flags) &
+             D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+            !CompatibleTypelessView(color_desc.Format, format))
+            return false;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT load{color_to_msaa_depth ? format
+                                                                   : DXGI_FORMAT_R16_UNORM};
+        const auto load_flags = color_to_msaa_depth ? D3D12_FORMAT_SUPPORT1_SHADER_LOAD
+                                                    : D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                                                          D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+        if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &load,
+                                                        sizeof(load))) ||
+            (load.Support1 & load_flags) != load_flags)
+            return false;
+        if (msaa_depth_to_color) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT rtv{format};
+            if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &rtv,
+                                                            sizeof(rtv))) ||
+                !(rtv.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+                return false;
+            if (!(b.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+                // Keep pure SRV/UAV images in their original native allocation class.
+                auto temp = b;
+                temp.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+                constexpr u64 max_scratch = 64ULL * 1024 * 1024;
+                const auto allocation = device.Device()->GetResourceAllocationInfo(0, 1, &temp);
+                if (!allocation.SizeInBytes || allocation.SizeInBytes > max_scratch)
+                    return false;
+                D3D12_HEAP_PROPERTIES heap{};
+                heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                if (FAILED(device.Device()->CreateCommittedResource(
+                        &heap, D3D12_HEAP_FLAG_NONE, &temp, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        nullptr, IID_PPV_ARGS(&scratch))))
+                    return false;
+            }
+        }
+    } else if (!mixed &&
+               (a_volume || source.info.props.is_depth == destination.info.props.is_depth ||
+                a.MipLevels != 1 || b.MipLevels != 1 || a.DepthOrArraySize != b.DepthOrArraySize)) {
+        return false;
+    }
+
+    const auto mip_slices = [](const D3D12_RESOURCE_DESC& desc, u32 mip) {
+        const u32 depth_or_layers = desc.DepthOrArraySize;
+        return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                   ? std::max(depth_or_layers >> mip, 1u)
+                   : depth_or_layers;
+    };
+    bool direct_mixed{}, initialize_mixed{};
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+    if (mixed) {
+        const auto& array_desc = a_volume ? b : a;
+        if (source.info.props.is_depth || destination.info.props.is_depth || source.has_stencil ||
+            destination.has_stencil || source.info.props.is_volume != a_volume ||
+            destination.info.props.is_volume != b_volume || source.info.props.is_block ||
+            destination.info.props.is_block || source.base_layer || destination.base_layer ||
+            !a.DepthOrArraySize || !b.DepthOrArraySize || !a.MipLevels ||
+            a.MipLevels > b.MipLevels || a.MipLevels != source.info.resources.levels ||
+            b.MipLevels != destination.info.resources.levels || b.MipLevels > VideoCore::MAX_MIPS)
+            return false;
+        if ((a_volume && a.DepthOrArraySize != source.info.size.depth) ||
+            (b_volume && b.DepthOrArraySize != destination.info.size.depth) ||
+            (!a_volume && (a.DepthOrArraySize != source.native_layers ||
+                           a.DepthOrArraySize != source.info.resources.layers)) ||
+            (!b_volume && (b.DepthOrArraySize != destination.native_layers ||
+                           b.DepthOrArraySize != destination.info.resources.layers)))
+            return false;
+        initialize_mixed = a.MipLevels != b.MipLevels;
+        u32 slice_count{};
+        for (u32 mip = 0; mip < a.MipLevels; ++mip) {
+            const u32 slices = mip_slices(a, mip);
+            const u32 dest_slices = mip_slices(b, mip);
+            if (slices > dest_slices)
+                return false;
+            slice_count += slices;
+            initialize_mixed |= slices != dest_slices;
+        }
+        const auto native_texel_bytes = [](const VideoCore::ImageInfo& info) -> u32 {
+            if (IsRgb96(info.pixel_format))
+                return 16;
+            const auto packed = ColorCarrierBytes(GpuColorTransferPacking(info));
+            return packed ? packed : info.num_bits / 8;
+        };
+        const u32 texel_bytes = native_texel_bytes(source.info);
+        if (!texel_bytes || texel_bytes != native_texel_bytes(destination.info) ||
+            (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            (b.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            return false;
+        D3D12_FEATURE_DATA_FORMAT_INFO info{a.Format};
+        if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info,
+                                                        sizeof(info))) ||
+            info.PlaneCount != 1)
+            return false;
+        D3D12_FEATURE_DATA_D3D12_OPTIONS13 options{};
+        direct_mixed = SUCCEEDED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13,
+                                                                      &options, sizeof(options))) &&
+                       options.TextureCopyBetweenDimensionsSupported;
+        if (!direct_mixed) {
+            if (slice_count > 256)
+                return false;
+            constexpr u64 max_bytes = 64ULL * 1024 * 1024;
+            constexpr u64 offset_mask = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1;
+            footprints.reserve(slice_count);
+            u64 bytes{};
+            for (u32 mip = 0; mip < a.MipLevels; ++mip) {
+                // Every array layer uses the first layer's layout for this mip.
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+                u32 rows{};
+                u64 row_bytes{};
+                device.Device()->GetCopyableFootprints(&array_desc, mip, 1, 0, &layout, &rows,
+                                                       &row_bytes, nullptr);
+                const auto& fp = layout.Footprint;
+                const u64 width = std::max<u64>(array_desc.Width >> mip, 1);
+                const u32 height = std::max(array_desc.Height >> mip, 1u);
+                if (layout.Offset || fp.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT ||
+                    rows != height || fp.Width != width || fp.Height != height || fp.Depth != 1 ||
+                    !CompatibleTypelessView(array_desc.Format, fp.Format) ||
+                    row_bytes != width * texel_bytes || row_bytes > fp.RowPitch)
+                    return false;
+                const u64 extent = u64(rows - 1) * fp.RowPitch + row_bytes;
+                for (u32 z = 0; z < mip_slices(a, mip); ++z) {
+                    layout.Offset = (bytes + offset_mask) & ~offset_mask;
+                    if (layout.Offset > max_bytes || extent > max_bytes - layout.Offset)
+                        return false;
+                    footprints.push_back(layout);
+                    bytes = layout.Offset + extent;
+                }
+            }
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC desc{};
+            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            desc.Width = bytes;
+            desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+            desc.SampleDesc.Count = 1;
+            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(device.Device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                nullptr, IID_PPV_ARGS(&scratch))))
+                return false;
+        }
+    }
+
+    std::array<ResourceCache::Range, 4> aliases{};
+    u32 alias_count{};
+    for (const auto& entry : active_ranges)
+        aliases[alias_count++] = entry;
+    if (source.info.guest_address != range.address)
+        aliases[alias_count++] = {source.info.guest_address, source.info.guest_size};
+    if (source.has_stencil && source.info.stencil_addr != stencil_range.address)
+        aliases[alias_count++] = {source.info.stencil_addr, source.info.stencil_size};
+    const auto lease = acquire_memory(std::span{aliases}.first(alias_count));
+    if (!lease)
+        return false;
+    winrt::check_hresult(allocator->Reset());
+    winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
+    RecordingGuard recording{*this};
+    const bool initialize_depth =
+        same_depth_storage && (a.DepthOrArraySize != b.DepthOrArraySize || !copy_primary ||
+                               (destination.has_stencil && !copy_stencil));
+    if (expand_color || initialize_mixed || initialize_depth) {
+        // Destination-only slices/mips/planes still belong to guest memory.
+        // Load them before replacing the authoritative GPU subresources.
+        destination.resident = false;
+        destination.cpu_dirty = true;
+        destination.guest.clear();
+        destination.stencil_guest.clear();
+        images.Upload(destination, commands.Get());
+    }
+    const auto transition = [&](ImageCache::Image& image, D3D12_RESOURCE_STATES state) {
+        if (same_depth_storage && image.has_stencil) {
+            images.BarrierDepthStencilPlanes(image, commands.Get(),
+                                             copy_primary ? state : image.state,
+                                             copy_stencil ? state : image.stencil_state);
+        } else {
+            images.Barrier(image, commands.Get(), state);
+        }
+    };
+    if (!shader_depth_alias) {
+        transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(destination, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    if (shader_depth_alias) {
+        if (msaa_depth_to_color)
+            image_migration_scratch = std::move(scratch);
+        auto* intermediate = msaa_depth_to_color ? image_migration_scratch.Get() : nullptr;
+        images.RecordColorMsaaDepthAlias(source, destination, commands.Get(), intermediate);
+        if (intermediate) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {intermediate, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                  D3D12_RESOURCE_STATE_COPY_SOURCE};
+            commands->ResourceBarrier(1, &barrier);
+            images.Barrier(destination, commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+            commands->CopyResource(destination.Native(), intermediate);
+        }
+    } else if (same_depth_storage) {
+        if (multisampled) {
+            // The destination transition may have selected a different
+            // pattern. The full subresource copies use the source pattern.
+            SetSamplePositions(commands.Get(), source.info.num_samples, source.sample_positions);
+        }
+        ImageCache::RecordDepthStencilCopies(source, destination, commands.Get(), 0,
+                                             first_destination_layer, source.native_layers,
+                                             copy_primary, copy_stencil);
+        if (multisampled && copy_primary)
+            destination.sample_positions = source.sample_positions;
+    } else if (expand_color) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = source.Native();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = destination.Native();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const u32 layers = a_volume ? 1 : a.DepthOrArraySize;
+        for (u32 slice = 0; slice < layers; ++slice) {
+            for (u32 mip = 0; mip < a.MipLevels; ++mip) {
+                from.SubresourceIndex = mip + slice * a.MipLevels;
+                to.SubresourceIndex = mip + (first_destination_layer + slice) * b.MipLevels;
+                commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            }
+        }
+    } else if (!mixed) {
+        commands->CopyResource(destination.Native(), source.Native());
+    } else {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = source.Native();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = destination.Native();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const auto for_each_slice = [&](auto&& copy) {
+            u32 index{};
+            for (u32 mip = 0; mip < a.MipLevels; ++mip) {
+                const u32 width = std::max(static_cast<u32>(a.Width) >> mip, 1u);
+                const u32 height = std::max(a.Height >> mip, 1u);
+                for (u32 z = 0; z < mip_slices(a, mip); ++z) {
+                    from.SubresourceIndex = mip + (a_volume ? 0 : z * a.MipLevels);
+                    to.SubresourceIndex = mip + (b_volume ? 0 : z * b.MipLevels);
+                    const u32 source_z = a_volume ? z : 0;
+                    const D3D12_BOX slice{0, 0, source_z, width, height, source_z + 1};
+                    copy(index++, a_volume ? &slice : nullptr, b_volume ? z : 0);
+                }
+            }
+        };
+        if (direct_mixed) {
+            for_each_slice([&](u32, const D3D12_BOX* slice, u32 z) {
+                commands->CopyTextureRegion(&to, 0, 0, z, &from, slice);
+            });
+        } else {
+            // Keep the intermediate alive through submission and failure recovery.
+            image_migration_scratch = std::move(scratch);
+            D3D12_TEXTURE_COPY_LOCATION staged{};
+            staged.pResource = image_migration_scratch.Get();
+            staged.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            for_each_slice([&](u32 index, const D3D12_BOX* slice, u32) {
+                staged.PlacedFootprint = footprints[index];
+                commands->CopyTextureRegion(&staged, 0, 0, 0, &from, slice);
+            });
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {staged.pResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            commands->ResourceBarrier(1, &barrier);
+            for_each_slice([&](u32 index, const D3D12_BOX*, u32 z) {
+                staged.PlacedFootprint = footprints[index];
+                commands->CopyTextureRegion(&to, 0, 0, z, &staged, nullptr);
+            });
+        }
+    }
+    if (multisampled && same_color_storage)
+        destination.sample_positions = source.sample_positions;
+    images.Barrier(source, commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+    images.Barrier(destination, commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+    winrt::check_hresult(commands->Close());
+    ProfileSample(runtime_profile, "runtime_submit_wait", 128,
+                  [&] { device.Wait(SubmitCommands()); });
+
+    image_migration_scratch.Reset();
+    // No guest writeback is needed: only move ownership after the complete copy.
+    source.written = false;
+    source.stencil_written = false;
+    source.cpu_dirty = true;
+    source.resident = false;
+    source.guest.clear();
+    source.stencil_guest.clear();
+    destination.guest.clear();
+    destination.stencil_guest.clear();
+    destination.resident = true;
+    destination.cpu_dirty = false;
+    destination.written = copy_primary;
+    destination.stencil_written = copy_stencil;
+    resources.InvalidateCpu(active_ranges);
+    inputs.InvalidateCpu(active_ranges);
+    UpdateImageWatches();
+    recording.completed = true;
+    return true;
+}
+
 void CommandRuntime::CompleteImages(std::span<const ResourceCache::Range> cpu_ranges) {
     images.CommitDownloads();
     images.InvalidateCpu(cpu_ranges);
@@ -607,6 +1158,9 @@ void CommandRuntime::CompleteImages(std::span<const ResourceCache::Range> cpu_ra
 u64 CommandRuntime::SubmitCommands(u64 fence) {
     if (!fence)
         fence = device.Submit(commands.Get());
+    gpu_commands.ResetDecayableBufferStatesAfterSubmit();
+    resources.ResetDecayableBufferStatesAfterSubmit();
+    inputs.ResetDecayableBufferStatesAfterSubmit();
     if (timestamp_recorded) {
         timestamp_fence = fence;
         timestamp_recorded = false;
@@ -620,42 +1174,68 @@ u64 CommandRuntime::SubmitCommands(u64 fence) {
     return fence;
 }
 void CommandRuntime::MaterializeColorClear(const AmdGpu::ColorBuffer& buffer,
-                                           const VideoCore::ImageInfo& info) {
-    if (!buffer.info.fast_clear || !buffer.cmask_base_address)
+                                           const VideoCore::ImageInfo& info,
+                                           bool decompress_fmask) {
+    if (!decompress_fmask && (!buffer.info.fast_clear || !buffer.cmask_base_address))
         return;
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
                               [&] { return std::unique_lock{mutex}; });
+    const auto fmask =
+        decompress_fmask ? std::optional{FmaskResolveLayout(buffer, info)} : std::nullopt;
+    constexpr u64 budget = 64ULL * 1024 * 1024;
+    const u64 cmask_size = CmaskBytes(buffer);
+    if (info.guest_size > budget ||
+        (fmask && info.guest_size + cmask_size + fmask->guest_size > budget))
+        throw std::runtime_error("D3D12 color metadata exceeds the staging budget");
+    if (fmask && (!buffer.cmask_base_address || fmask->guest_address != buffer.FmaskAddress()))
+        throw std::runtime_error("D3D12 FMASK requires explicit, unambiguous metadata addresses");
+    const std::array<ResourceCache::Range, 3> ranges{{
+        {info.guest_address, info.guest_size},
+        {buffer.CmaskAddress(), cmask_size},
+        {fmask ? fmask->guest_address : 0, fmask ? fmask->guest_size : 0},
+    }};
+    const auto active_ranges = std::span{ranges}.first(fmask ? 3 : 2);
     MaintainMemory();
     if (!contexts.empty()) {
-        const std::array<ResourceCache::Range, 2> ranges{
-            {{info.guest_address, info.guest_size}, {buffer.CmaskAddress(), CmaskBytes(buffer)}}};
-        auto& context = NextContext(ranges);
+        auto& context = NextContext(active_ranges);
         struct Scope {
             bool& active;
-            ~Scope() {
-                active = false;
-            }
+            ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
-        context.MaterializeColorClear(buffer, info);
+        context.MaterializeColorClear(buffer, info, decompress_fmask);
         return;
     }
     DrainContexts();
     if (failed)
         throw std::runtime_error(
             "D3D12 command runtime requires recreation after recording failure");
-    if (info.guest_size > 64 * 1024 * 1024)
-        throw std::runtime_error("D3D12 CMASK exceeds color budget");
+    if (fmask) {
+        for (u32 i = 0; i < ranges.size(); ++i) {
+            const auto& a = ranges[i];
+            if (!a.address || !a.size || a.address > UINT64_MAX - a.size ||
+                resources.HasRepeatedBacking(a.address, a.size))
+                throw std::runtime_error("Invalid D3D12 FMASK decompression backing");
+            for (u32 j = 0; j < i; ++j) {
+                const auto& b = ranges[j];
+                if (resources.Aliases(a.address, a.size, b.address, b.size))
+                    throw std::runtime_error("D3D12 FMASK decompression planes overlap");
+            }
+        }
+    }
     device.WaitForGpu();
-    const std::array<ResourceCache::Range, 2> ranges{
-        {{info.guest_address, info.guest_size}, {buffer.CmaskAddress(), CmaskBytes(buffer)}}};
-    SynchronizeImages(ranges, true);
-    const auto memory_access = acquire_memory ? acquire_memory(ranges) : nullptr;
-    MaterializeColorClearImpl(buffer, info);
+    SynchronizeImages(active_ranges, true);
+    if (fmask)
+        SynchronizeBuffers(active_ranges, true);
+    const auto memory_access = acquire_memory ? acquire_memory(active_ranges) : nullptr;
+    if (fmask && !memory_access)
+        throw std::runtime_error("D3D12 FMASK decompression requires stable guest mappings");
+    MaterializeColorClearImpl(buffer, info, fmask ? &*fmask : nullptr);
 }
 void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer,
-                                               const VideoCore::ImageInfo& info) {
-    if (!buffer.info.fast_clear || !buffer.cmask_base_address)
+                                               const VideoCore::ImageInfo& info,
+                                               const VideoCore::ImageInfo* fmask) {
+    if (!fmask && (!buffer.info.fast_clear || !buffer.cmask_base_address))
         return;
     const u64 slice_bytes = (u64(buffer.cmask_slice.tile_max) + 1) * 128;
     const u64 metadata_bytes = CmaskBytes(buffer);
@@ -675,18 +1255,38 @@ void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer
         u32 layer, x, y;
     };
     std::vector<Tile> tiles;
+    std::vector<Tile> fmask_zero_tiles;
     std::optional<CmaskAddress> address;
     const u32 coverage_log2 = buffer.attrib.num_samples_log2;
     if (buffer.info.compression &&
         (!coverage_log2 || coverage_log2 > 3 || buffer.attrib.num_fragments_log2 != coverage_log2))
         throw std::runtime_error("Unsupported D3D12 CMASK sample/fragment configuration");
-    const u32 expanded_code = buffer.info.compression ? (12u | coverage_log2) : 15u;
-    // Sea Islands uses CMASK code 0 for non-DCC fast clears, including FMASK-backed MSAA.
-    const u32 clear_code = 0u;
+    const u32 expanded_code = buffer.info.compression ? CmaskColorWithExplicitFmask(coverage_log2)
+                                                      : CmaskColorUncompressed;
+    // Eliminating a color clear alone does not write FMASK. Keep its logical zero
+    // in CMASK rather than exposing stale per-pixel data as an explicit map.
+    const bool keep_implicit_map = buffer.info.compression && buffer.FmaskAddress() && !fmask;
+    const u32 materialized_code = keep_implicit_map ? CmaskColorWithZeroFmask : expanded_code;
+    const u32 width = fmask ? buffer.Pitch() : info.size.width;
+    const u32 height = fmask ? buffer.Height() : info.size.height;
+    if (fmask) {
+        const auto& color_layout = info.mips_layout[0];
+        const auto& map_layout = fmask->mips_layout[0];
+        const u64 color_bytes = u64(color_layout.pitch) * color_layout.height * info.num_samples *
+                                info.resources.layers * (info.num_bits / 8);
+        if (!width || !height || (width & 7u) || (height & 7u) || !info.props.is_tiled ||
+            width > color_layout.pitch || height > color_layout.height ||
+            width > map_layout.pitch || height > map_layout.height || info.resources.levels != 1 ||
+            color_layout.offset || color_layout.size != color_bytes ||
+            color_bytes != info.guest_size || buffer.NumSlices() != info.resources.layers ||
+            buffer.NumSlices() != fmask->resources.layers)
+            throw std::runtime_error("D3D12 FMASK decompression tile extent is unsupported");
+    }
     for (u32 layer = buffer.BaseSlice(); layer < buffer.NumSlices(); ++layer) {
         const auto slice = std::span{metadata}.subspan(layer * slice_bytes, slice_bytes);
-        if (std::ranges::all_of(slice, [expanded_code](u8 value) {
-                return value == (expanded_code | (expanded_code << 4));
+        if (std::ranges::all_of(slice, [expanded_code, materialized_code](u8 value) {
+                return value == (expanded_code | (expanded_code << 4)) ||
+                       value == (materialized_code | (materialized_code << 4));
             }))
             continue;
         if (!address) {
@@ -697,21 +1297,24 @@ void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer
             if (address->slice_bytes != slice_bytes)
                 throw std::runtime_error("D3D12 CMASK slice does not match descriptor");
         }
-        for (u32 y = 0; y < info.size.height; y += 8)
-            for (u32 x = 0; x < info.size.width; x += 8) {
+        for (u32 y = 0; y < height; y += 8)
+            for (u32 x = 0; x < width; x += 8) {
                 const auto [byte, shift] = address->At(layer, x, y);
                 const u32 code = (metadata.at(byte) >> shift) & 15;
-                if (code != clear_code && code != expanded_code)
-                    throw std::runtime_error("Unsupported D3D12 CMASK color/FMASK tile state");
-                if (code == clear_code) {
+                if (code == expanded_code || (keep_implicit_map && code == materialized_code))
+                    continue;
+                if (code == CmaskColorClear && buffer.info.fast_clear)
                     tiles.push_back({layer, x, y});
-                    metadata[byte] = (metadata[byte] & ~(15u << shift)) | (expanded_code << shift);
-                }
+                else if (!(fmask && code == CmaskColorWithZeroFmask))
+                    throw std::runtime_error("Unsupported D3D12 CMASK color/FMASK tile state");
+                if (fmask)
+                    fmask_zero_tiles.push_back({layer, x, y});
+                metadata[byte] = (metadata[byte] & ~(15u << shift)) | (materialized_code << shift);
             }
     }
-    if (tiles.empty())
+    if (tiles.empty() && fmask_zero_tiles.empty())
         return;
-    if (VideoCore::IsPresentationTraceActive()) {
+    if (!tiles.empty() && VideoCore::IsPresentationTraceActive()) {
         nlohmann::json event{{"kind", "native_cmask_clear"},
                              {"address", info.guest_address},
                              {"cmask_address", buffer.CmaskAddress()},
@@ -722,33 +1325,58 @@ void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer
                              {"clear_word1", buffer.clear_word1}};
         VideoCore::RecordPresentationEvent(event.dump());
     }
-    const auto clear = DecodeColorClear(buffer);
-    if (!clear || clear->pixel_bytes * 8 != info.num_bits ||
-        clear->data_format != u32(buffer.GetDataFmt()) ||
-        clear->number_format != u32(buffer.GetNumberFmt()))
-        throw std::runtime_error("Unsupported D3D12 CMASK clear format");
-    if (resources.Aliases(info.guest_address, info.guest_size, buffer.CmaskAddress(),
-                          metadata_bytes))
-        throw std::runtime_error("D3D12 CMASK metadata overlaps color storage");
-    std::vector<u8> color(info.guest_size), linear(info.guest_size);
-    read(info.guest_address, color);
-    const auto original_color = color;
-    VideoCore::ConvertTiling(color, linear, info, false);
-    const auto& layout = info.mips_layout[0];
-    for (const auto& tile : tiles)
-        for (u32 sample = 0; sample < info.num_samples; ++sample)
-            for (u32 y = tile.y; y < std::min(tile.y + 8, info.size.height); ++y)
-                for (u32 x = tile.x; x < std::min(tile.x + 8, info.size.width); ++x) {
-                    const u64 offset =
-                        (((u64(tile.layer) * info.num_samples + sample) * layout.height + y) *
-                             layout.pitch +
-                         x) *
-                        clear->pixel_bytes;
-                    if (offset + clear->pixel_bytes > linear.size())
-                        throw std::runtime_error("D3D12 CMASK texel exceeds color storage");
-                    std::memcpy(linear.data() + offset, clear->pixel.data(), clear->pixel_bytes);
-                }
-    VideoCore::ConvertTiling(linear, color, info, true);
+    std::vector<u8> color, original_color;
+    if (!tiles.empty()) {
+        const auto clear = DecodeColorClear(buffer);
+        if (!clear || clear->pixel_bytes * 8 != info.num_bits ||
+            clear->data_format != u32(buffer.GetDataFmt()) ||
+            clear->number_format != u32(buffer.GetNumberFmt()))
+            throw std::runtime_error("Unsupported D3D12 CMASK clear format");
+        if (resources.Aliases(info.guest_address, info.guest_size, buffer.CmaskAddress(),
+                              metadata_bytes))
+            throw std::runtime_error("D3D12 CMASK metadata overlaps color storage");
+        color.resize(info.guest_size);
+        read(info.guest_address, color);
+        original_color = color;
+        std::vector<u8> linear(info.guest_size);
+        VideoCore::ConvertTiling(color, linear, info, false);
+        const auto& layout = info.mips_layout[0];
+        for (const auto& tile : tiles)
+            for (u32 sample = 0; sample < info.num_samples; ++sample)
+                for (u32 y = tile.y; y < std::min(tile.y + 8, height); ++y)
+                    for (u32 x = tile.x; x < std::min(tile.x + 8, width); ++x) {
+                        const u64 offset =
+                            (((u64(tile.layer) * info.num_samples + sample) * layout.height + y) *
+                                 layout.pitch +
+                             x) *
+                            clear->pixel_bytes;
+                        if (offset + clear->pixel_bytes > linear.size())
+                            throw std::runtime_error("D3D12 CMASK texel exceeds color storage");
+                        std::memcpy(linear.data() + offset, clear->pixel.data(),
+                                    clear->pixel_bytes);
+                    }
+        VideoCore::ConvertTiling(linear, color, info, true);
+    }
+    std::vector<u8> maps, original_maps;
+    if (fmask && !fmask_zero_tiles.empty()) {
+        maps.resize(fmask->guest_size);
+        read(fmask->guest_address, maps);
+        original_maps = maps;
+        std::vector<u8> linear(fmask->guest_size);
+        VideoCore::ConvertTiling(maps, linear, *fmask, false);
+        const auto& layout = fmask->mips_layout[0];
+        const u32 bytes = fmask->num_bits / 8;
+        for (const auto& tile : fmask_zero_tiles)
+            for (u32 y = tile.y; y < tile.y + 8; ++y) {
+                const u64 offset =
+                    ((u64(tile.layer) * layout.height + y) * layout.pitch + tile.x) * bytes;
+                if (offset + 8u * bytes > linear.size())
+                    throw std::runtime_error("D3D12 FMASK tile exceeds map storage");
+                // All logical samples still select fragment zero. This is not identity expansion.
+                std::memset(linear.data() + offset, 0, 8u * bytes);
+            }
+        VideoCore::ConvertTiling(linear, maps, *fmask, true);
+    }
     const auto commit = [&](VAddr base, const std::vector<u8>& before,
                             const std::vector<u8>& after) {
         for (size_t offset = 0; offset < after.size();) {
@@ -763,6 +1391,9 @@ void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer
         }
     };
     commit(info.guest_address, original_color, color);
+    if (fmask)
+        commit(fmask->guest_address, original_maps, maps);
+    // Publish the CMASK state only after its explicit color and map data are in place.
     commit(buffer.CmaskAddress(), original_metadata, metadata);
 }
 void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo runtime,
@@ -803,9 +1434,7 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
         auto& context = NextContext(writes, reads);
         struct Scope {
             bool& active;
-            ~Scope() {
-                active = false;
-            }
+            ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
         context.Dispatch(params, runtime, groups, border_colors, indirect_address);
@@ -845,7 +1474,7 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
                               shaders.FeatureLevel11_1OrHigher()};
     std::vector<D3D12_ROOT_PARAMETER> parameters(2);
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants = {0, 0, 20};
+    parameters[0].Constants = {0, 0, sizeof(Shader::PushData) / sizeof(u32)};
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[1].Constants = {2, 0, 3};
     const auto add_table = [&](const auto& ranges) {
@@ -888,8 +1517,26 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
     BeginImages();
     const auto cpu_ranges = bindings.CpuRanges(border_colors);
     SynchronizeImages(cpu_ranges, true);
-    SynchronizeBuffers(bindings.ImageRanges(), true);
-    bindings.PrepareImages();
+    const auto image_ranges = bindings.ImageRanges();
+    const bool raw_conflict =
+        images.HasDirtyImages() && std::ranges::any_of(image_ranges, [&](const auto& range) {
+            return resources.HasPendingWrites(range.address, range.size);
+        });
+    SynchronizeBuffers(image_ranges, true);
+    bindings.PrepareImages([&](ImageCache::Image& source, ImageCache::Image& destination) {
+        const auto& info = destination.info;
+        if (raw_conflict || (source.info.props.is_depth && !source.msaa) || info.props.is_depth ||
+            (indirect_address &&
+             resources.Aliases(info.guest_address, info.guest_size, indirect_address, 12)))
+            return false;
+        const auto overlaps = [&](const auto& range) {
+            return resources.Aliases(info.guest_address, info.guest_size, range.address,
+                                     range.size);
+        };
+        return std::ranges::count_if(image_ranges, overlaps) == 1 &&
+               std::ranges::none_of(cpu_ranges, overlaps) &&
+               MigrateResidentImage(source, destination);
+    });
     auto access_ranges = bindings.AccessRanges(border_colors);
     if (indirect_address)
         access_ranges.push_back({indirect_address, 12});
@@ -914,9 +1561,7 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
     buffer_commands_open = true;
     struct BufferScope {
         bool& open;
-        ~BufferScope() {
-            open = false;
-        }
+        ~BufferScope() { open = false; }
     } buffer_scope{buffer_commands_open};
     BeginGpuTiming();
     RecordingGuard recording{*this};
@@ -937,7 +1582,7 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
         shared_memory.resize(group_count * runtime.hw.cs.shared_memory_size);
     }
     bindings.Upload(commands.Get(), push, planes, border_colors, read, gds, shared_memory);
-    std::array<u32, 20> constants{};
+    std::array<u32, sizeof(Shader::PushData) / sizeof(u32)> constants{};
     commands->SetComputeRootSignature(root.Get());
     commands->SetPipelineState(pipeline.Get());
     static_assert(sizeof(push) <= sizeof(constants));
@@ -989,6 +1634,7 @@ void CommandRuntime::CopyDepthStencil(const VideoCore::ImageInfo& source,
         append_range(reads, info.stencil_addr, info.stencil_size);
     };
     append_image_reads(source);
+    const u32 source_range_count = reads.size();
     append_image_reads(destination);
     if (copy_depth)
         append_range(writes, destination.guest_address, destination.guest_size);
@@ -999,9 +1645,7 @@ void CommandRuntime::CopyDepthStencil(const VideoCore::ImageInfo& source,
         auto& context = NextContext(writes, reads);
         struct Scope {
             bool& active;
-            ~Scope() {
-                active = false;
-            }
+            ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
         context.CopyDepthStencil(source, destination, base_layer, layers, copy_depth, copy_stencil);
@@ -1012,19 +1656,80 @@ void CommandRuntime::CopyDepthStencil(const VideoCore::ImageInfo& source,
         throw std::runtime_error(
             "D3D12 command runtime requires recreation after recording failure");
     BeginImages();
-    SynchronizeImages(reads, true);
+    const std::span<const ResourceCache::Range> source_ranges =
+        std::span{reads}.first(source_range_count);
+    const std::span<const ResourceCache::Range> destination_ranges =
+        std::span{reads}.subspan(source_range_count);
+    const auto alias = [&](const auto& a, const auto& b) {
+        return resources.Aliases(a.address, a.size, b.address, b.size);
+    };
+    const auto distinct_planes = [&](auto ranges) {
+        return ranges.size() < 2 || !alias(ranges.front(), ranges.back());
+    };
+    const auto has_source_buffer = [&](const CommandRuntime& owner) {
+        return std::ranges::any_of(source_ranges, [&](const auto& range) {
+            return owner.resources.HasPendingWrites(range.address, range.size);
+        });
+    };
+    const auto has_external_source = [&](const CommandRuntime& owner) {
+        return has_source_buffer(owner) ||
+               std::ranges::any_of(source_ranges, [&](const auto& range) {
+                   return owner.images.HasPendingWrites(range.address, range.size);
+               });
+    };
+    ImageCache::Image* input{};
+    const auto repeated_backing = [&](const auto& range) {
+        return resources.HasRepeatedBacking(range.address, range.size);
+    };
+    if (acquire_memory && source.num_samples == destination.num_samples && layers &&
+        u64(base_layer) + layers <= destination.resources.layers && destination.props.is_depth &&
+        source.size == destination.size && source.pixel_format == destination.pixel_format &&
+        source.num_bits == destination.num_bits &&
+        source.props.has_stencil == destination.props.has_stencil &&
+        source.resources.levels == destination.resources.levels && distinct_planes(source_ranges) &&
+        distinct_planes(destination_ranges) &&
+        std::ranges::none_of(source_ranges, repeated_backing) &&
+        std::ranges::none_of(destination_ranges, repeated_backing) &&
+        std::ranges::none_of(source_ranges,
+                             [&](const auto& src) {
+                                 return std::ranges::any_of(
+                                     destination_ranges,
+                                     [&](const auto& dst) { return alias(src, dst); });
+                             }) &&
+        !has_source_buffer(*this) &&
+        (!coordinator || (!has_external_source(*coordinator) &&
+                          std::ranges::none_of(coordinator->contexts, [&](const auto& peer) {
+                              return peer.get() != this && has_external_source(*peer);
+                          })))) {
+        input =
+            images.FindDepthStencilCopySource(source, base_layer, layers, copy_depth, copy_stencil);
+    }
+    const std::span<const ResourceCache::Range> flush_ranges =
+        input ? destination_ranges : std::span<const ResourceCache::Range>{reads};
+    SynchronizeImages(flush_ranges, true);
     SynchronizeBuffers(reads, true);
-    const auto memory_access = acquire_memory ? acquire_memory(reads) : nullptr;
-    auto& input = images.GetImage(source, ConvertFormat(source.pixel_format),
-                                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, base_layer, layers);
-    auto& output = images.GetImage(destination, ConvertFormat(destination.pixel_format),
+    auto memory_access = acquire_memory ? acquire_memory(reads) : nullptr;
+    if (input && !memory_access) {
+        // If there is no stable mapping lease, go back through the guest copy.
+        input = nullptr;
+        SynchronizeImages(source_ranges, true);
+        memory_access = acquire_memory ? acquire_memory(reads) : nullptr;
+    }
+    const bool resident_input = input != nullptr;
+    if (!input)
+        input = &images.GetImage(source, ConvertImageFormat(source.pixel_format),
+                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, base_layer, layers);
+    auto& output = images.GetImage(destination, ConvertImageFormat(destination.pixel_format),
                                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, base_layer, layers);
+    if (!resident_input && input->native_layers != output.native_layers)
+        throw std::runtime_error("D3D12 depth/stencil override copy layer counts differ");
 
     winrt::check_hresult(allocator->Reset());
     winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
     BeginGpuTiming();
     RecordingGuard recording{*this};
-    images.CopyDepthStencil(input, output, commands.Get(), copy_depth, copy_stencil);
+    images.CopyDepthStencil(*input, output, commands.Get(), copy_depth, copy_stencil,
+                            base_layer - input->base_layer);
     images.PrepareDownloads(commands.Get());
     EndGpuTiming();
     winrt::check_hresult(commands->Close());
@@ -1041,23 +1746,49 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     if (failed)
         throw std::runtime_error(
             "D3D12 command runtime requires recreation after recording failure");
+    const auto selected_layers = VideoCore::ResolveLayerPolicy::SelectCommonLayerCount(
+        source.resources.layers, source_layer, layers, destination.resources.layers,
+        destination_layer, layers);
+    if (!selected_layers)
+        throw std::runtime_error("Invalid D3D12 color resolve layer selection");
+    const u32 resolved_layers = *selected_layers;
+    if (!source.size.width || !source.size.height || source.size.width > destination.size.width ||
+        source.size.height > destination.size.height)
+        throw std::runtime_error("D3D12 color resolve region exceeds the destination");
+    const u32 common_layers = std::min(source.resources.layers - source_layer,
+                                       destination.resources.layers - destination_layer);
+    if (layers > common_layers)
+        throw std::runtime_error("D3D12 color resolve exceeds the common layer range");
+    // Materialize equally sized native ranges even when the guest color views start at
+    // different slices or have different allocation sizes. Keep guest indices for FMASK.
     MaintainMemory();
     const auto metadata = fmask ? std::optional{FmaskResolveLayout(*fmask, source)} : std::nullopt;
+    if (metadata && metadata->guest_address != fmask->FmaskAddress())
+        throw std::runtime_error("D3D12 FMASK resolve requires an unambiguous metadata address");
     const ResourceCache::Range metadata_range{metadata ? metadata->guest_address : 0,
                                               metadata ? metadata->guest_size : 0};
+    const bool has_cmask = metadata && fmask->CmaskAddress();
+    const ResourceCache::Range cmask_range{has_cmask ? fmask->CmaskAddress() : 0,
+                                           has_cmask ? CmaskBytes(*fmask) : 0};
+    const std::array<ResourceCache::Range, 4> access_ranges{{
+        {source.guest_address, source.guest_size},
+        {destination.guest_address, destination.guest_size},
+        metadata_range,
+        cmask_range,
+    }};
+    const auto active_ranges = std::span{access_ranges}.first(has_cmask ? 4 : metadata ? 3 : 2);
     if (!contexts.empty()) {
-        const ResourceCache::Range target{destination.guest_address, destination.guest_size};
-        const std::array<ResourceCache::Range, 2> inputs{
-            {{source.guest_address, source.guest_size}, metadata_range}};
-        auto& context = NextContext({&target, 1}, std::span{inputs}.first(metadata ? 2 : 1));
+        const std::array<ResourceCache::Range, 3> inputs{
+            {access_ranges[0], metadata_range, cmask_range}};
+        auto& context = NextContext(active_ranges.subspan(1, 1),
+                                    std::span{inputs}.first(active_ranges.size() - 1));
         struct Scope {
             bool& active;
-            ~Scope() {
-                active = false;
-            }
+            ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
-        context.Resolve(source, destination, source_layer, destination_layer, layers, fmask);
+        context.Resolve(source, destination, source_layer, destination_layer, resolved_layers,
+                        fmask);
         return;
     }
     DrainContexts();
@@ -1065,48 +1796,133 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
         throw std::runtime_error(
             "D3D12 command runtime requires recreation after recording failure");
     BeginImages();
-    const std::array<ResourceCache::Range, 3> access_ranges{
-        {{source.guest_address, source.guest_size},
-         {destination.guest_address, destination.guest_size},
-         metadata_range}};
-    const auto color_ranges = std::span{access_ranges}.first(2);
-    SynchronizeImages(color_ranges, true);
-    SynchronizeBuffers(color_ranges, true);
-    if (metadata) {
-        if (resources.Aliases(metadata_range.address, metadata_range.size, source.guest_address,
-                              source.guest_size) ||
-            resources.Aliases(metadata_range.address, metadata_range.size,
-                              destination.guest_address, destination.guest_size))
-            throw std::runtime_error("D3D12 FMASK resolve metadata overlaps color");
-        SynchronizeImages({&metadata_range, 1}, false);
-        SynchronizeBuffers({&metadata_range, 1}, false);
+    const auto color_ranges = active_ranges.first(2);
+    const auto metadata_ranges = active_ranges.subspan(2);
+    const auto aliases = [&](const auto& a, const auto& b) {
+        return resources.Aliases(a.address, a.size, b.address, b.size);
+    };
+    for (const auto& range : metadata_ranges) {
+        if (range.address > UINT64_MAX - range.size ||
+            std::ranges::any_of(color_ranges,
+                                [&](const auto& color) { return aliases(range, color); }))
+            throw std::runtime_error("Invalid D3D12 FMASK resolve metadata range");
     }
-    const auto memory_access =
-        acquire_memory ? acquire_memory(std::span{access_ranges}.first(metadata ? 3 : 2)) : nullptr;
-    auto& input = images.GetImage(source, ConvertFormat(source.pixel_format),
-                                  D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, source_layer, layers);
-    auto& output =
-        images.GetImage(destination, ConvertFormat(destination.pixel_format),
-                        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, destination_layer, layers);
+    if (has_cmask && aliases(cmask_range, metadata_range))
+        throw std::runtime_error("D3D12 resolve CMASK overlaps FMASK");
+    // Reuse only the local GPU writer of a disjoint source. Partial, stale and
+    // multiply-owned ranges still go through the original writeback path.
+    const auto has_source_buffer = [&](const CommandRuntime& owner) {
+        return owner.resources.HasPendingWrites(source.guest_address, source.guest_size);
+    };
+    const auto has_external_source = [&](const CommandRuntime& owner) {
+        return has_source_buffer(owner) ||
+               owner.images.HasPendingWrites(source.guest_address, source.guest_size);
+    };
+    ImageCache::Image* resident_input{};
+    if (!resources.Aliases(source.guest_address, source.guest_size, destination.guest_address,
+                           destination.guest_size) &&
+        !has_source_buffer(*this) &&
+        (!coordinator || (!has_external_source(*coordinator) &&
+                          std::ranges::none_of(coordinator->contexts, [&](const auto& peer) {
+                              return peer.get() != this && has_external_source(*peer);
+                          })))) {
+        resident_input = images.FindResolveSource(source, source_layer, resolved_layers,
+                                                  destination.resources.levels);
+    }
+    SynchronizeImages(resident_input ? color_ranges.subspan(1) : color_ranges, true);
+    SynchronizeBuffers(color_ranges, true);
+    if (!metadata_ranges.empty()) {
+        SynchronizeImages(metadata_ranges, false);
+        SynchronizeBuffers(metadata_ranges, false);
+    }
+    const auto memory_access = acquire_memory ? acquire_memory(active_ranges) : nullptr;
+    if (has_cmask && !memory_access)
+        throw std::runtime_error("D3D12 FMASK resolve requires stable CMASK and FMASK mappings");
+    auto& input = resident_input ? *resident_input
+                                 : images.GetImage(source, ConvertImageFormat(source.pixel_format),
+                                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                                   source_layer, resolved_layers);
+    const u32 first_source_layer = source_layer - input.base_layer;
+    auto& output = images.GetImage(destination, ConvertImageFormat(destination.pixel_format),
+                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, destination_layer,
+                                   resolved_layers);
     if (metadata) {
-        if (input.base_layer > metadata->resources.layers ||
-            input.native_layers > metadata->resources.layers - input.base_layer)
+        if (source_layer > metadata->resources.layers ||
+            resolved_layers > metadata->resources.layers - source_layer)
             throw std::runtime_error("D3D12 FMASK resolve layers exceed guest metadata");
     }
     D3D12Resource fmask_upload;
     if (metadata) {
         const u32 width = source.size.width, height = source.size.height;
-        const u64 entries = u64(width) * height * input.native_layers;
+        const u64 entries = u64(width) * height * resolved_layers;
         if (entries > (64ULL * 1024 * 1024) / sizeof(u32))
             throw std::runtime_error("D3D12 FMASK resolve upload exceeds budget");
-        std::vector<u8> tiled(metadata->guest_size), linear(metadata->guest_size);
-        read(metadata_range.address, tiled);
-        VideoCore::ConvertTiling(tiled, linear, *metadata, false);
-        const u32 coverage_samples = 1u << fmask->attrib.num_samples_log2;
-        const u32 fragment_count = 1u << fmask->attrib.num_fragments_log2;
-        if (coverage_samples != source.num_samples || fragment_count != source.num_samples)
-            throw std::runtime_error(
-                "D3D12 FMASK resolve requires equal coverage and fragment counts");
+        const u32 coverage_samples = source.num_samples;
+        const u32 fragment_count = source.num_samples;
+        const u32 tiles_x = (width + 7) / 8, tiles_y = (height + 7) / 8;
+        std::vector<u8> zero_tiles;
+        bool needs_explicit_maps = true;
+        const auto tile_index = [tiles_x, tiles_y](u32 layer, u32 x, u32 y) {
+            return (u64(layer) * tiles_y + y / 8) * tiles_x + x / 8;
+        };
+        if (has_cmask) {
+            if (width > fmask->Pitch() || height > fmask->Height() ||
+                fmask->NumSlices() != source.resources.layers)
+                throw std::runtime_error("D3D12 resolve region exceeds CMASK geometry");
+            const u64 slice_bytes = cmask_range.size / fmask->NumSlices();
+            std::optional<CmaskAddress> address;
+            std::vector<u8> cmask(cmask_range.size);
+            read(cmask_range.address, cmask);
+            zero_tiles.resize(u64(resolved_layers) * tiles_x * tiles_y);
+            const u32 explicit_code = CmaskColorWithExplicitFmask(fmask->attrib.num_samples_log2);
+            needs_explicit_maps = false;
+            const u64 tiles_per_slice = u64(tiles_x) * tiles_y;
+            for (u32 layer = 0; layer < resolved_layers; ++layer) {
+                const auto slice =
+                    std::span{cmask}.subspan(u64(source_layer + layer) * slice_bytes, slice_bytes);
+                if (std::ranges::all_of(slice, [explicit_code](u8 value) {
+                        return value == (explicit_code | (explicit_code << 4));
+                    })) {
+                    needs_explicit_maps = true;
+                    continue;
+                }
+                if (std::ranges::all_of(slice, [](u8 value) {
+                        return value == (CmaskColorWithZeroFmask | (CmaskColorWithZeroFmask << 4));
+                    })) {
+                    std::ranges::fill(std::span{zero_tiles}.subspan(u64(layer) * tiles_per_slice,
+                                                                    tiles_per_slice),
+                                      u8{1});
+                    continue;
+                }
+                if (!address) {
+                    address.emplace(fmask->Pitch(), fmask->Height(),
+                                    source.alt_tile ? AmdGpu::GetAltPipeConfig(fmask->GetTileMode())
+                                                    : AmdGpu::GetPipeConfig(fmask->GetTileMode()),
+                                    fmask->info.cmask_is_linear);
+                    if (address->slice_bytes != slice_bytes)
+                        throw std::runtime_error(
+                            "D3D12 resolve CMASK slice does not match descriptor");
+                }
+                for (u32 y = 0; y < height; y += 8)
+                    for (u32 x = 0; x < width; x += 8) {
+                        const auto [byte, shift] = address->At(source_layer + layer, x, y);
+                        const u32 code = (cmask.at(byte) >> shift) & 15;
+                        if (code == CmaskColorWithZeroFmask)
+                            zero_tiles[tile_index(layer, x, y)] = 1;
+                        else if (code == explicit_code)
+                            needs_explicit_maps = true;
+                        else
+                            throw std::runtime_error("D3D12 resolve found unsupported CMASK state");
+                    }
+            }
+        }
+        std::vector<u8> linear;
+        if (needs_explicit_maps) {
+            std::vector<u8> tiled(metadata->guest_size);
+            linear.resize(metadata->guest_size);
+            read(metadata_range.address, tiled);
+            VideoCore::ConvertTiling(tiled, linear, *metadata, false);
+        }
         const u32 sample_bits = coverage_samples == 8 ? 4 : coverage_samples == 4 ? 2 : 1;
         const auto& mip = metadata->mips_layout[0];
         const u32 metadata_bytes_per_pixel = metadata->num_bits / 8;
@@ -1114,10 +1930,14 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
             throw std::runtime_error("Unsupported D3D12 FMASK metadata element size");
         std::vector<u32> maps;
         maps.reserve(entries);
-        for (u32 layer = 0; layer < input.native_layers; ++layer)
+        for (u32 layer = 0; layer < resolved_layers; ++layer)
             for (u32 y = 0; y < height; ++y)
                 for (u32 x = 0; x < width; ++x) {
-                    const u64 metadata_layer = u64(input.base_layer) + layer;
+                    if (!zero_tiles.empty() && zero_tiles[tile_index(layer, x, y)]) {
+                        maps.push_back(0);
+                        continue;
+                    }
+                    const u64 metadata_layer = u64(source_layer) + layer;
                     const u64 pixel = (metadata_layer * mip.height + y) * mip.pitch + x;
                     const u64 offset = pixel * metadata_bytes_per_pixel;
                     if (offset > linear.size() || metadata_bytes_per_pixel > linear.size() - offset)
@@ -1151,7 +1971,7 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     auto* fmask_resource = fmask_upload.Get();
     if (fmask_resource)
         input_resources.push_back(std::move(fmask_upload));
-    images.Resolve(input, output, commands.Get(), fmask_resource);
+    images.Resolve(input, output, commands.Get(), first_source_layer, fmask_resource);
     images.PrepareDownloads(commands.Get());
     EndGpuTiming();
     winrt::check_hresult(commands->Close());

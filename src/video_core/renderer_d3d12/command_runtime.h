@@ -16,7 +16,7 @@
 
 namespace D3D12 {
 class CommandRuntime {
-public:
+  public:
     CommandRuntime();
     ~CommandRuntime();
     using AcquireMemory =
@@ -31,21 +31,15 @@ public:
         trim_external_memory = std::move(trim);
     }
     u64 MemoryBytes() const;
-    const MemoryBudget::Statistics& MemoryStatistics() const {
-        return memory_budget.Stats();
-    }
+    const MemoryBudget::Statistics& MemoryStatistics() const { return memory_budget.Stats(); }
     ResourceCache::UploadStatistics BufferStatistics(bool input = false) const;
     struct AsyncStatistics {
         u64 commands{}, batches{}, hazard_waits{}, capacity_waits{};
         u64 gpu_draw_batches{}, gpu_dispatches{}, gpu_index_expansions{};
         u32 peak_in_flight{};
     };
-    const AsyncStatistics& AsyncStats() const {
-        return async_statistics;
-    }
-    void SetMemoryAccess(AcquireMemory acquire) {
-        acquire_memory = std::move(acquire);
-    }
+    const AsyncStatistics& AsyncStats() const { return async_statistics; }
+    void SetMemoryAccess(AcquireMemory acquire) { acquire_memory = std::move(acquire); }
     u64 OcclusionCounter(bool reset = false);
     struct RecoveryCheckpoint {
         const CommandRuntime* owner{};
@@ -109,6 +103,7 @@ public:
         bool clear_depth{};
         bool clear_stencil{};
         bool clear_only{};
+        bool rasterizer_discard{};
         bool flat_last{}, viewport_transform{};
         bool viewport_index_enabled{};
         std::array<std::array<float, 4>, 16> viewport_xy{};
@@ -123,6 +118,7 @@ public:
         std::array<float, 24> clip_planes{};
         D3D12_BLEND_DESC blend{};
         bool constant_alpha_blend_emulation{};
+        bool guest_depth_clamp_enabled{true};
         D3D12_RASTERIZER_DESC rasterizer{};
         D3D12_DEPTH_STENCIL_DESC depth{};
         std::array<D3D12_VIEWPORT, AmdGpu::NUM_VIEWPORTS> viewports{};
@@ -143,9 +139,11 @@ public:
         bool flip_x{};
         bool provoking_last{};
         bool point_fill{};
+        bool point_expand{};
         bool point_keep_front{};
         bool point_cull{true};
         bool line_expand{};
+        bool line_primitive{};
         bool line_keep_front{};
         bool line_cull{true};
         float line_width{1.f};
@@ -177,26 +175,21 @@ public:
     void CopyDepthStencil(const VideoCore::ImageInfo& source,
                           const VideoCore::ImageInfo& destination, u32 base_layer, u32 layers,
                           bool copy_depth, bool copy_stencil);
-    void MaterializeColorClear(const AmdGpu::ColorBuffer& buffer, const VideoCore::ImageInfo& info);
+    void MaterializeColorClear(const AmdGpu::ColorBuffer& buffer, const VideoCore::ImageInfo& info,
+                               bool decompress_fmask = false);
     std::shared_ptr<VideoCore::ResidentFrame> CapturePresentation(const VideoCore::ImageInfo& info);
-    u64 Flush();
-    ResourceCache& Resources() {
-        return resources;
-    }
+    u64 Flush(bool synchronize_guest = true);
+    ResourceCache& Resources() { return resources; }
     u32 StrmoutFilledSize();
     std::span<u8, 65536> Gds();
-    const TransferPool& Transfers() const {
-        return *transfer_pool;
-    }
+    const TransferPool& Transfers() const { return *transfer_pool; }
     const PersistentCache::Statistics& ShaderDiskCacheStatistics() const {
         return shaders.PersistentStatistics();
     }
     const PersistentCache::Statistics& PipelineCacheStatistics() const {
         return persistent_pipelines.GetStatistics();
     }
-    D3D12DeviceContext& Device() {
-        return device;
-    }
+    D3D12DeviceContext& Device() { return device; }
 
     using ImageWatches = std::function<void(std::span<const ImageCache::Watch>)>;
     void SetImageResidency(ImageWatches callback);
@@ -218,7 +211,7 @@ public:
         return residency_statistics;
     }
 
-private:
+  private:
     static u64 NextRuntimeIdentity();
     const u64 recovery_identity{NextRuntimeIdentity()};
     struct RecordingGuard {
@@ -230,7 +223,8 @@ private:
         }
     };
     void MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer,
-                                   const VideoCore::ImageInfo& info);
+                                   const VideoCore::ImageInfo& info,
+                                   const VideoCore::ImageInfo* fmask = nullptr);
     void DrawClearOnly(const DrawRequest& request);
     bool failed{}, trimming_memory{}, recovery_abandoned{}, destruction_drained{};
     bool output_merger_logic_op_supported{}, uint4_render_target_supported{};
@@ -266,6 +260,8 @@ private:
     void SynchronizeImages(std::span<const ResourceCache::Range> ranges, bool invalidate,
                            bool all = false);
     void CompleteImages(std::span<const ResourceCache::Range> cpu_ranges = {});
+    bool MigrateResidentImage(ImageCache::Image& source, ImageCache::Image& destination);
+    Microsoft::WRL::ComPtr<ID3D12Resource> image_migration_scratch;
     u64 SubmitCommands(u64 fence = 0);
     explicit CommandRuntime(D3D12DeviceContext& shared) : device{shared} {}
     CommandRuntime& NextContext(std::span<const ResourceCache::Range> writes = {},

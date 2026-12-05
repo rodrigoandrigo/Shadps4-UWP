@@ -10,6 +10,7 @@
 #include "video_core/renderer_d3d12/shader_cache.h"
 #include "video_core/renderer_d3d12/logic_op_format.h"
 #include "video_core/renderer_d3d12/image_cache.h"
+#include "video_core/texture_cache/cpu_tiling.h"
 
 namespace D3D12 {
 namespace {
@@ -329,11 +330,53 @@ void Transfer(uint tiled_address, uint linear_address) {
     value = ((value & 0xfu) << 12u) | ((value & 0xf0u) << 4u) |
             ((value & 0xf00u) >> 4u) | ((value & 0xf000u) >> 12u);
     StoreBits(destination, 16u, value);
+#elif COLOR_PACKING == 1
+    uint value = LoadBits(source, 16u);
+#if IS_TILER
+    value = ((value << 1u) & 0xffffu) | (value >> 15u);
+#else
+    value = (value >> 1u) | ((value & 1u) << 15u);
+#endif
+    StoreBits(destination, 16u, value);
+#elif COLOR_PACKING == 2
+#if IS_TILER
+    uint4 original = source_data.Load4(linear_address);
+    uint packed = 0u;
+    for (uint c = 0u; c < 4u; ++c) {
+        uint bits = c == 3u ? 2u : 10u;
+        uint mask = (1u << bits) - 1u;
+        int limit = 1 << (bits - 1u);
+        int value = asint(original[c]);
+        packed |= (uint(clamp(value, -limit, limit - 1)) & mask) << (c * 10u);
+    }
+    StoreBits(tiled_address, 32u, packed);
+#else
+    uint packed = LoadBits(tiled_address, 32u);
+    uint4 extended = uint4(0u, 0u, 0u, 0u);
+    for (uint c = 0u; c < 4u; ++c) {
+        uint bits = c == 3u ? 2u : 10u;
+        uint shift = 32u - bits;
+        int value = asint((packed >> (c * 10u)) << shift) >> shift;
+        extended[c] = uint(value);
+    }
+    dest_data.Store4(linear_address, extended);
+#endif
+#elif COLOR_PACKING == 3 || COLOR_PACKING == 4
+    // Keep encoded sRGB bytes, not linear float values. Only the native carrier gets alpha.
+#if IS_TILER
+    StoreBits(tiled_address, BITS_PER_PIXEL, source_data.Load(linear_address));
+#else
+    dest_data.Store(linear_address, LoadBits(tiled_address, BITS_PER_PIXEL) | 0xff000000u);
+#endif
 #elif BITS_PER_PIXEL < 32
     StoreBits(destination, BITS_PER_PIXEL, LoadBits(source, BITS_PER_PIXEL));
 #else
     for (uint offset = 0u; offset < BYTES_PER_PIXEL; offset += 4u)
         dest_data.Store(destination + offset, source_data.Load(source + offset));
+#if BITS_PER_PIXEL == 96 && !IS_TILER
+    // The host RGBA32 carrier has one extra word. No guest write may include it.
+    dest_data.Store(linear_address + 12u, uint(RGB96_ALPHA));
+#endif
 #endif
 #endif
 }
@@ -361,7 +404,8 @@ void main(uint3 dispatch : SV_DispatchThreadID) {
                 x, y, slice, info.pitch, info.height, min(MICRO_TILE_THICKNESS, 4u),
                 info.sample_index);
     }
-    uint native_bytes = LOGIC_OP ? 16u : BYTES_PER_PIXEL;
+    uint native_bytes = (LOGIC_OP || BITS_PER_PIXEL == 96) ? 16u :
+                        HOST_COLOR_BYTES ? HOST_COLOR_BYTES : BYTES_PER_PIXEL;
     uint linear_offset = info.linear_offset + z * info.depth_pitch + y * info.row_pitch +
                          x * native_bytes;
     Transfer(tiled_offset, linear_offset);
@@ -396,20 +440,23 @@ Microsoft::WRL::ComPtr<ID3D12RootSignature> CreateRootSignature(ID3D12Device* de
     return root;
 }
 
-std::array<std::wstring, 16> SpecDefines(std::span<const u32, 16> specs) {
-    static constexpr std::array<const wchar_t*, 16> names{
+constexpr size_t TilingSpecCount = 19;
+
+std::array<std::wstring, TilingSpecCount> SpecDefines(std::span<const u32, TilingSpecCount> specs) {
+    static constexpr std::array<const wchar_t*, TilingSpecCount> names{
         L"BITS_PER_PIXEL",    L"NUM_SAMPLES",    L"MICRO_TILE_MODE", L"MICRO_TILE_THICKNESS",
         L"IS_TILER",          L"ARRAY_MODE",     L"PIPE_CONFIG",     L"BANK_WIDTH",
         L"BANK_HEIGHT",       L"NUM_BANKS",      L"NUM_BANK_BITS",   L"TILE_SPLIT_BYTES",
-        L"MACRO_TILE_ASPECT", L"IS_MACRO_TILED", L"LOGIC_OP",        L"SWAP_4444"};
-    std::array<std::wstring, 16> defines{};
+        L"MACRO_TILE_ASPECT", L"IS_MACRO_TILED", L"LOGIC_OP",        L"SWAP_4444",
+        L"RGB96_ALPHA",       L"COLOR_PACKING",  L"HOST_COLOR_BYTES"};
+    std::array<std::wstring, TilingSpecCount> defines{};
     for (size_t index = 0; index < names.size(); ++index) {
         defines[index] = std::wstring{L"-D"} + names[index] + L"=" + std::to_wstring(specs[index]);
     }
     return defines;
 }
 
-u64 KeyHash(std::span<const u32, 16> specs) {
+u64 KeyHash(std::span<const u32, TilingSpecCount> specs) {
     u64 hash = 1469598103934665603ull;
     for (const u32 value : specs) {
         hash ^= value;
@@ -428,26 +475,33 @@ u32 EntryHeight(const VideoCore::ImageInfo& info, u32 mip) {
     return info.props.is_block ? std::max<u32>((layout.height + 3) / 4, 1u) : layout.height;
 }
 
-std::array<u32, 16> SpecValues(const VideoCore::ImageInfo& info, bool is_tiler, bool logic_op) {
+std::array<u32, TilingSpecCount> SpecValues(const VideoCore::ImageInfo& info, bool is_tiler,
+                                            bool logic_op) {
     const auto micro_tile_mode = AmdGpu::GetMicroTileMode(info.tile_mode);
     const bool macro = AmdGpu::IsMacroTiled(info.array_mode);
     const u32 thickness = AmdGpu::GetMicroTileThickness(info.array_mode);
-    std::array<u32, 16> specs{info.num_bits,
-                              info.num_samples,
-                              u32(micro_tile_mode),
-                              thickness,
-                              u32(is_tiler),
-                              u32(info.array_mode),
-                              0u,
-                              1u,
-                              1u,
-                              1u,
-                              1u,
-                              1u,
-                              1u,
-                              u32(macro),
-                              u32(logic_op),
-                              u32(info.pixel_format == vk::Format::eB4G4R4A4UnormPack16)};
+    const u32 rgb96_alpha = info.num_bits == 96 ? Rgb96CarrierAlpha(info.pixel_format) : 0u;
+    const auto packing = GpuColorTransferPacking(info);
+    std::array<u32, TilingSpecCount> specs{
+        info.num_bits,
+        info.num_samples,
+        u32(micro_tile_mode),
+        thickness,
+        u32(is_tiler),
+        u32(info.array_mode),
+        0u,
+        1u,
+        1u,
+        1u,
+        1u,
+        1u,
+        1u,
+        u32(macro),
+        u32(logic_op),
+        u32(info.pixel_format == vk::Format::eB4G4R4A4UnormPack16),
+        rgb96_alpha,
+        u32(packing),
+        ColorCarrierBytes(packing)};
     if (macro) {
         const auto macro_tile_mode =
             AmdGpu::CalculateMacrotileMode(info.tile_mode, info.num_bits, info.num_samples);
@@ -491,9 +545,11 @@ u64 FootprintBytes(std::span<const TilingEntry> entries) {
 bool TilingRuntime::Supported(const VideoCore::ImageInfo& info, size_t entries) {
     if (!info.resources.levels || info.resources.levels > 16 || !info.resources.layers ||
         !std::has_single_bit(info.num_samples) || info.num_samples > 16 ||
-        (info.props.is_block && info.num_samples != 1) ||
-        (info.num_bits == 96 && info.props.is_tiled) || !entries || entries > 32768 ||
+        (info.props.is_block && info.num_samples != 1) || !entries || entries > 32768 ||
         entries % info.resources.levels || !info.guest_size || info.guest_size > 64 * 1024 * 1024)
+        return false;
+    if (info.num_bits == 96 && (!IsRgb96(info.pixel_format) ||
+                                (info.props.is_tiled && !VideoCore::SupportsTiledRgb96(info))))
         return false;
     switch (info.num_bits) {
     case 8:
@@ -506,12 +562,16 @@ bool TilingRuntime::Supported(const VideoCore::ImageInfo& info, size_t entries) 
     default:
         return false;
     }
+    const bool converted_color = GpuColorTransferPacking(info) != ColorTransferPacking::None;
+    u64 last_mip_end{};
     for (u32 mip = 0; mip < info.resources.levels; ++mip) {
         const auto& layout = info.mips_layout[mip];
         const u64 plane = u64(EntryPitch(info, mip)) * EntryHeight(info, mip) * (info.num_bits / 8);
         if (!plane || !layout.size || layout.offset > info.guest_size ||
-            layout.size > info.guest_size - layout.offset)
+            layout.size > info.guest_size - layout.offset ||
+            (converted_color && layout.offset < last_mip_end))
             return false;
+        last_mip_end = layout.offset + layout.size;
     }
     return true;
 }
@@ -539,6 +599,11 @@ TilingRuntime::Entries(const VideoCore::ImageInfo& info,
         entry.visible_height =
             info.props.is_block ? (footprint.Footprint.Height + 3) / 4 : footprint.Footprint.Height;
         entry.depth = footprint.Footprint.Depth;
+        if ((info.num_bits == 96 || GpuColorTransferPacking(info) != ColorTransferPacking::None) &&
+            (footprint.Offset > UINT32_MAX ||
+             u64(entry.row_pitch) * entry.visible_height > UINT32_MAX ||
+             u64(entry.width) * entry.visible_height * entry.depth > UINT32_MAX))
+            return {};
         entry.depth_pitch = entry.row_pitch * entry.visible_height;
         const u32 plane = subresource / info.resources.levels;
         entry.slice = base_layer + plane / info.num_samples;
@@ -626,6 +691,9 @@ bool TilingRuntime::CanRecord(const VideoCore::ImageInfo& info,
                               std::span<const TilingEntry> entries, bool tile) const {
     if (!Supported(info, entries.size()))
         return false;
+    const u32 packed_bytes = ColorCarrierBytes(GpuColorTransferPacking(info));
+    const u32 carrier_bytes = info.num_bits == 96 ? 16 : packed_bytes;
+    u64 last_carrier_end{};
     for (const auto& entry : entries) {
         if (entry.mip >= info.resources.levels || !entry.pitch || !entry.height ||
             u64(entry.width) * entry.visible_height * entry.depth != entry.texels ||
@@ -636,6 +704,18 @@ bool TilingRuntime::CanRecord(const VideoCore::ImageInfo& info,
             entry.width > entry.pitch || entry.visible_height > entry.height ||
             entry.sample >= info.num_samples)
             return false;
+        if (carrier_bytes) {
+            const u64 row_bytes = u64(entry.width) * carrier_bytes;
+            if (entry.linear_offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
+                entry.row_pitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT ||
+                entry.linear_offset < last_carrier_end || row_bytes > entry.row_pitch ||
+                (packed_bytes && entry.tiled_offset % (info.num_bits / 8)))
+                return false;
+            last_carrier_end = u64(entry.linear_offset) + u64(entry.depth - 1) * entry.depth_pitch +
+                               u64(entry.visible_height - 1) * entry.row_pitch + row_bytes;
+            if (last_carrier_end > UINT32_MAX)
+                return false;
+        }
         const u64 plane_bytes = u64(entry.pitch) * entry.height * (info.num_bits / 8);
         if (info.props.is_tiled) {
             if ((u64(entry.slice) + entry.depth) * info.num_samples > layout.size / plane_bytes)
@@ -694,8 +774,9 @@ void TilingRuntime::Dispatch(ID3D12GraphicsCommandList* commands, const VideoCor
     commands->SetComputeRootShaderResourceView(
         0, (is_tiler ? active->input.Get() : active->staging.Get())->GetGPUVirtualAddress());
     commands->SetComputeRootUnorderedAccessView(1, active->output->GetGPUVirtualAddress());
-    const auto format =
-        logic_op ? GetLogicOpFormat(ConvertFormat(info.pixel_format)) : LogicOpFormat{};
+    const auto format = logic_op ? GetLogicOpFormat(ConvertFormat(info.pixel_format),
+                                                    GetLogicOpPackedFormat(info.pixel_format))
+                                 : LogicOpFormat{};
     for (const auto& entry : entries) {
         TilingInfoCB translation{u32(info.bank_swizzle),
                                  info.micro_tiled_mips,

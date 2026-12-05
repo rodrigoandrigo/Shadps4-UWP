@@ -29,6 +29,28 @@ inline void SwapIndexBytes(std::span<u8> bytes, AmdGpu::IndexSwapMode swap) {
         }
     }
 }
+inline std::vector<u32> ConvertPatchPrimitiveIndices(std::span<const u32> input, u32 control_points,
+                                                     std::optional<u32> restart = {}) {
+    constexpr size_t max_indices = 4 * 1024 * 1024;
+    if (!control_points || control_points > 32)
+        throw std::runtime_error("Invalid D3D12 patch control-point count");
+    std::vector<u32> output;
+    const auto append_segment = [&](std::span<const u32> indices) {
+        const size_t complete = indices.size() - indices.size() % control_points;
+        if (complete > max_indices || output.size() > max_indices - complete)
+            throw std::runtime_error("Converted D3D12 patch indices exceed upload budget");
+        output.insert(output.end(), indices.begin(), indices.begin() + complete);
+    };
+    size_t first{};
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (restart && input[i] == *restart) {
+            append_segment(input.subspan(first, i - first));
+            first = i + 1;
+        }
+    }
+    append_segment(input.subspan(first));
+    return output;
+}
 inline std::vector<u32> ConvertPrimitiveIndices(AmdGpu::PrimitiveType primitive,
                                                 std::span<const u32> input,
                                                 std::optional<u32> restart = {},
@@ -161,7 +183,8 @@ inline std::vector<u32> ConvertPolygonFlatVertices(AmdGpu::PrimitiveType primiti
     const auto segment = [&](size_t count) {
         if (primitive == AmdGpu::PrimitiveType::Polygon && count >= 3) {
             const u32 triangles = u32(count - 2);
-            output.insert(output.end(), triangles, (u32(output.size()) + triangles) * 3 - 1);
+            for (u32 triangle = 0; triangle < triangles; ++triangle)
+                output.push_back(u32(output.size()) * 3 + 2);
         } else if (primitive == AmdGpu::PrimitiveType::QuadList ||
                    primitive == AmdGpu::PrimitiveType::QuadStrip) {
             const size_t step = primitive == AmdGpu::PrimitiveType::QuadList ? 4 : 2;

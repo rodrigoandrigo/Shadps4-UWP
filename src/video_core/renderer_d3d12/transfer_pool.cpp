@@ -4,6 +4,7 @@
 #include <limits>
 #include <stdexcept>
 #include <winrt/base.h>
+#include <winrt/Windows.System.h>
 
 namespace D3D12 {
 namespace {
@@ -54,6 +55,13 @@ D3D12Resource TransferPool::Acquire(u64 size, D3D12_HEAP_TYPE heap) {
             entries.erase(entries.begin() + best);
             ++statistics.reuses;
             return resource;
+        }
+        try {
+            const auto limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
+            const auto used = winrt::Windows::System::MemoryManager::AppMemoryUsage();
+            if (limit && (used >= limit || limit - used < size + 128ULL * 1024 * 1024))
+                TrimMemory(0);
+        } catch (const winrt::hresult_error&) {
         }
         const auto current = allocator.Stats();
         if (current.live_bytes <= budget - size && current.live_resources < ResourceLimit) {

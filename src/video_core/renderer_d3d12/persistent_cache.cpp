@@ -48,8 +48,7 @@ std::vector<u8> CompilerIdentity() {
     const std::filesystem::path core{std::wstring_view{name.data(), length}};
     std::vector<u8> result;
     for (const auto& path :
-         {core, core.parent_path() / L"dxcompiler.dll", core.parent_path() / L"dxil.dll",
-          core.parent_path() / L"spirv_to_dxil.dll"}) {
+         {core, core.parent_path() / L"dxcompiler.dll", core.parent_path() / L"dxil.dll"}) {
         std::ifstream file{path, std::ios::binary};
         if (!file)
             return {};

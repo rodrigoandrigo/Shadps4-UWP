@@ -42,7 +42,7 @@ std::string RuntimeErrorTrace(D3D12DeviceContext& device) {
 } // namespace
 
 class Rasterizer final : public VideoCore::GpuCommandSink, public VideoCore::GpuMemorySink {
-public:
+  public:
     Rasterizer(AmdGpu::Liverpool& liverpool, Core::MemoryManager& memory);
     ~Rasterizer() override;
     void Draw(bool indexed, u32 index_offset = 0) override;
@@ -72,16 +72,15 @@ public:
     void ScopedMarkerInsertColor(std::string_view, u32, bool = false) override {}
     std::shared_ptr<void> AcquireCpuAccess(VAddr address, u64 size, bool write) override;
     std::shared_ptr<void> AcquireMemoryMappingAccess() override;
-    std::shared_ptr<VideoCore::ResidentFrame> CapturePresentation(
-        const VideoCore::ImageInfo& info) override;
+    std::shared_ptr<VideoCore::ResidentFrame>
+    CapturePresentation(const VideoCore::ImageInfo& info) override;
     void MapMemory(VAddr address, u64 size) override;
     void RegisterMemory(VAddr address, u64 size) override;
     void UnmapMemory(VAddr address, u64 size) override;
     bool InvalidateMemory(VAddr address, u64 size, bool assume_locks = false) override;
 
-private:
-    template <typename Function>
-    void Execute(Function&& function) {
+  private:
+    template <typename Function> void Execute(Function&& function) {
         std::scoped_lock lock{runtime_mutex};
         if (failed)
             return;
@@ -115,6 +114,7 @@ private:
     bool failed{};
     bool logged_draw{}, logged_dispatch{};
     bool alpha_blend_factor_supported{};
+    bool inverted_viewport_depth_supported{};
     struct IndirectDraw {
         u32 count, instances, first, first_instance;
         s32 base_vertex;

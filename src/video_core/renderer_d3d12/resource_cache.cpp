@@ -9,12 +9,13 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <fmt/format.h>
 #include <winrt/base.h>
 
 namespace D3D12 {
 namespace {
-std::vector<ResourceCache::Buffer::WriteTarget> UniqueRanges(
-    std::vector<ResourceCache::Buffer::WriteTarget> ranges) {
+std::vector<ResourceCache::Buffer::WriteTarget>
+UniqueRanges(std::vector<ResourceCache::Buffer::WriteTarget> ranges) {
     std::ranges::sort(ranges, [](const auto& a, const auto& b) {
         return a.offset != b.offset ? a.offset < b.offset : a.size > b.size;
     });
@@ -67,6 +68,65 @@ std::vector<ResourceCache::Watch> ResourceCache::Watches() const {
                         result.push_back({source.address + cursor - source.offset, end - cursor,
                                           buffer->written});
                 }
+    return result;
+}
+bool ResourceCache::HasPendingWrites(VAddr address, u64 size) const {
+    return std::ranges::any_of(buffers, [&](const auto& entry) {
+        const auto& buffer = *entry.second;
+        return buffer.written && BufferOverlaps(buffer, address, size);
+    });
+}
+ResourceCache::PresentationWrite ResourceCache::FindPresentationWrite(VAddr address, u64 size,
+                                                                      u64 copy_size) {
+    PresentationWrite result{};
+    if (!address || !size || address > UINT64_MAX - size)
+        return result;
+    const auto contiguous_identity = [&](VAddr start, u64 length) -> std::optional<VAddr> {
+        try {
+            const auto identity = Canonicalize(start, length);
+            if (identity.physical)
+                return identity.address;
+        } catch (const std::runtime_error&) {
+            // Presentation is opportunistic. Mapping failures use the fallback.
+        }
+        return {};
+    };
+    for (auto& [key, entry] : buffers) {
+        auto& buffer = *entry;
+        if (!buffer.written || !BufferOverlaps(buffer, address, size))
+            continue;
+        if (result.buffer || !copy_size || copy_size > size || copy_size > buffer.size ||
+            !persistent || !buffer.resident || buffer.download_requested || Changed(buffer, true)) {
+            return {nullptr, 0, true};
+        }
+        const auto identity = contiguous_identity(address, copy_size);
+        if (!identity)
+            return {nullptr, 0, true};
+        // A source covering the frame is not enough: bytes outside actual writeback
+        // views could belong to stale CPU data or a different GPU allocation.
+        for (const auto& target : buffer.targets) {
+            if (target.size < copy_size || target.offset > buffer.size ||
+                target.size > buffer.size - target.offset)
+                continue;
+            const auto origin = contiguous_identity(target.address, target.size);
+            if (!origin || *identity < *origin)
+                continue;
+            const u64 delta = *identity - *origin;
+            if (delta > target.size - copy_size)
+                continue;
+            const u64 offset = target.offset + delta;
+            if (std::ranges::any_of(buffer.dirty, [&](const auto& dirty) {
+                    return dirty.first < offset + copy_size && offset < dirty.first + dirty.second;
+                })) {
+                continue;
+            }
+            if (result.buffer && result.offset != offset)
+                return {nullptr, 0, true};
+            result = {&buffer, offset, false};
+        }
+        if (!result.buffer)
+            return {nullptr, 0, true};
+    }
     return result;
 }
 bool ResourceCache::RequestDownloads(std::span<const Range> ranges, bool all) {
@@ -320,11 +380,14 @@ ResourceCache::Buffer& ResourceCache::GetHostBuffer(VAddr identity, std::span<co
 std::vector<ResourceCache::View> ResourceCache::GetViews(std::span<const Range> ranges) {
     if (resolve_backing)
         return GetBackingViews(ranges);
+    const auto buffer_limit = allocator.Stats().budget_bytes;
     std::vector<Identity> identities;
     std::array<std::vector<Range>, 2> groups;
     for (const auto& range : ranges) {
-        if (range.size > 16ULL * 1024 * 1024 || range.address > UINT64_MAX - range.size - 3)
-            throw std::runtime_error("Invalid D3D12 guest buffer view");
+        if (range.size > buffer_limit || range.address > UINT64_MAX - range.size - 3)
+            throw std::runtime_error(fmt::format(
+                "Invalid D3D12 guest buffer view: address={:#x} size={} limit={}", range.address,
+                range.size, buffer_limit));
         const auto identity = Canonicalize(range.address, range.size);
         identities.push_back(identity);
         if (!range.address || !range.size)
@@ -367,6 +430,7 @@ std::vector<ResourceCache::View> ResourceCache::GetViews(std::span<const Range> 
     return result;
 }
 std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const Range> ranges) {
+    const auto buffer_limit = allocator.Stats().budget_bytes;
     struct Segment {
         VAddr address;
         u64 size, offset;
@@ -374,8 +438,10 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
     std::vector<std::vector<Segment>> backing(ranges.size());
     for (u32 i = 0; i < ranges.size(); ++i) {
         const auto& range = ranges[i];
-        if (range.size > 16ULL * 1024 * 1024 || range.address > UINT64_MAX - range.size)
-            throw std::runtime_error("Invalid D3D12 guest buffer view");
+        if (range.size > buffer_limit || range.address > UINT64_MAX - range.size)
+            throw std::runtime_error(fmt::format(
+                "Invalid D3D12 guest buffer view: address={:#x} size={} limit={}", range.address,
+                range.size, buffer_limit));
         if (!range.address || !range.size)
             continue;
         u64 offset{};
@@ -431,7 +497,7 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
                 bytes += range.size;
             }
         }
-        if (bytes > 16ULL * 1024 * 1024)
+        if (bytes > buffer_limit)
             throw std::runtime_error("Shared D3D12 buffer aliases exceed allocation budget");
         std::vector<std::pair<VAddr, u64>> layout;
         for (const auto& part : allocations)
@@ -514,7 +580,8 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
 }
 ResourceCache::Buffer& ResourceCache::GetBuffer(VAddr address, u64 size, bool physical,
                                                 bool gathered, bool host) {
-    if (!address || !size || size > 16ULL * 1024 * 1024 ||
+    const auto buffer_limit = allocator.Stats().budget_bytes;
+    if (!address || !size || size > buffer_limit ||
         size > std::numeric_limits<VAddr>::max() - address)
         throw std::runtime_error("Invalid D3D12 guest buffer range");
     const auto key = std::tuple{host, physical, address, size};
@@ -612,6 +679,13 @@ void ResourceCache::Barrier(Buffer& buffer, ID3D12GraphicsCommandList* commands,
             barrier.UAV.pResource = buffer.native.Get();
             commands->ResourceBarrier(1, &barrier);
         }
+        return;
+    }
+    if (buffer.state == D3D12_RESOURCE_STATE_COMMON &&
+        (state == D3D12_RESOURCE_STATE_COPY_SOURCE || state == D3D12_RESOURCE_STATE_COPY_DEST ||
+         state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
+         state == D3D12_RESOURCE_STATE_GENERIC_READ)) {
+        buffer.state = state;
         return;
     }
     D3D12_RESOURCE_BARRIER barrier{};
@@ -714,15 +788,18 @@ void ResourceCache::Upload(Buffer& buffer, ID3D12GraphicsCommandList* commands) 
 }
 void ResourceCache::PrepareDownload(ID3D12GraphicsCommandList* commands) {
     for (auto& [key, buffer] : buffers) {
-        if (!buffer->written || (persistent && !buffer->host && !buffer->download_requested))
+        if (!buffer->written ||
+            (persistent && buffer->resident && !buffer->host && !buffer->download_requested))
             continue;
         EnsureStaging(*buffer, true);
         Barrier(*buffer, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
         commands->CopyBufferRegion(buffer->readback.Get(), 0, buffer->native.Get(), 0,
                                    buffer->size);
     }
+}
+void ResourceCache::ResetDecayableBufferStatesAfterSubmit() noexcept {
     for (auto& [key, buffer] : buffers)
-        Barrier(*buffer, commands, D3D12_RESOURCE_STATE_COMMON);
+        buffer->state = D3D12_RESOURCE_STATE_COMMON;
 }
 void ResourceCache::RetireUploads(u64 fence) {
     transfer_fence = fence;
@@ -800,13 +877,9 @@ bool ResourceCache::InvalidateRange(VAddr address, u64 size, bool mapping) {
     }
     return true;
 }
-void ResourceCache::MapMemory(VAddr address, u64 size) {
-    InvalidateRange(address, size, true);
-}
+void ResourceCache::MapMemory(VAddr address, u64 size) { InvalidateRange(address, size, true); }
 void ResourceCache::RegisterMemory(VAddr address, u64 size) {
     InvalidateRange(address, size, true);
 }
-void ResourceCache::UnmapMemory(VAddr address, u64 size) {
-    InvalidateRange(address, size, true);
-}
+void ResourceCache::UnmapMemory(VAddr address, u64 size) { InvalidateRange(address, size, true); }
 } // namespace D3D12

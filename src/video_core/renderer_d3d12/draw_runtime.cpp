@@ -3,15 +3,6 @@
 
 #include <bit>
 
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <fstream>
-#include <regex>
-#include <stdexcept>
-#include <unordered_set>
-#include <nlohmann/json.hpp>
-#include <winrt/base.h>
 #include "common/logging/log.h"
 #include "d3d12_pipeline_cache.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -20,21 +11,131 @@
 #include "video_core/renderer_d3d12/blend_output_remap_policy.h"
 #include "video_core/renderer_d3d12/cmask_address.h"
 #include "video_core/renderer_d3d12/depth_bounds.h"
+#include "video_core/renderer_d3d12/depth_clamp_policy.h"
 #include "video_core/renderer_d3d12/depth_gate.h"
 #include "video_core/renderer_d3d12/expanded_raster_bias.h"
+#include "video_core/renderer_d3d12/indirect_batch_policy.h"
 #include "video_core/renderer_d3d12/logic_op_format.h"
 #include "video_core/renderer_d3d12/logic_op_policy.h"
 #include "video_core/renderer_d3d12/manual_stencil.h"
+#include "video_core/renderer_d3d12/packed_image_capabilities.h"
 #include "video_core/renderer_d3d12/primitive_conversion.h"
+#include "video_core/renderer_d3d12/primitive_rasterization.h"
 #include "video_core/renderer_d3d12/profile.h"
+#include "video_core/renderer_d3d12/rasterizer_discard_policy.h"
+#include "video_core/renderer_d3d12/render_area_policy.h"
 #include "video_core/renderer_d3d12/resource_bindings.h"
 #include "video_core/renderer_d3d12/temporal_jitter.h"
 #include "video_core/renderer_d3d12/viewport_index_policy.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <regex>
+#include <stdexcept>
+#include <unordered_set>
+#include <winrt/base.h>
 
 namespace D3D12 {
 namespace {
 Profile profile;
+
+D3D12_DEPTH_STENCIL_VIEW_DESC MakeDepthView(const ImageCache::Image& image, DXGI_FORMAT format,
+                                            D3D12_DSV_FLAGS flags, u32 layers = 0) {
+    D3D12_DEPTH_STENCIL_VIEW_DESC view{};
+    view.Format = format;
+    view.Flags = flags;
+    const u32 view_layers = layers ? std::min(layers, image.native_layers) : image.native_layers;
+    if (image.msaa) {
+        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
+        view.Texture2DMSArray = {0, view_layers};
+    } else {
+        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        view.Texture2DArray = {0, 0, view_layers};
+    }
+    return view;
+}
+
+void RecordDepthStencilClear(ImageCache& images, ImageCache::Image& image, ID3D12Device* device,
+                             ID3D12GraphicsCommandList* commands,
+                             D3D12_CPU_DESCRIPTOR_HANDLE handle, DXGI_FORMAT format,
+                             bool clear_depth, bool clear_stencil, float depth_value,
+                             UINT8 stencil_value, const RenderAreaPolicy::Extent& area) {
+    if (!clear_depth && !clear_stencil)
+        return;
+    D3D12_DSV_FLAGS view_flags = D3D12_DSV_FLAG_NONE;
+    if (image.has_stencil) {
+        if (!clear_depth)
+            view_flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        if (!clear_stencil)
+            view_flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        images.BarrierDepthStencilPlanes(
+            image, commands, clear_depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : image.state,
+            clear_stencil ? D3D12_RESOURCE_STATE_DEPTH_WRITE : image.stencil_state);
+    } else {
+        images.Barrier(image, commands, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    }
+    const auto view = MakeDepthView(image, format, view_flags, area.layers);
+    device->CreateDepthStencilView(image.Native(), &view, handle);
+    const auto flags = (clear_depth ? D3D12_CLEAR_FLAG_DEPTH : D3D12_CLEAR_FLAGS(0)) |
+                       (clear_stencil ? D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAGS(0));
+    const auto rect = RenderAreaPolicy::FullRect(area);
+    const D3D12_RECT native_rect{rect.left, rect.top, rect.right, rect.bottom};
+    commands->ClearDepthStencilView(handle, flags, depth_value, stencil_value, 1, &native_rect);
+}
+
+bool IsPackedRgb16DxgiFormat(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_B5G6R5_UNORM || format == DXGI_FORMAT_B5G5R5A1_UNORM ||
+           format == DXGI_FORMAT_B4G4R4A4_UNORM;
+}
+RenderAreaPolicy::Extent GetRenderArea(const std::array<ImageCache::Image*, 8>& colors,
+                                       const ImageCache::Image* depth) {
+    RenderAreaPolicy::Extent area{};
+    for (const auto* color : colors) {
+        if (color) {
+            area.Include(color->info.size.width, color->info.size.height, color->native_layers);
+        }
+    }
+    if (depth) {
+        area.Include(depth->info.size.width, depth->info.size.height, depth->native_layers);
+    }
+    return area;
+}
+D3D12_RECT ToD3D12Rect(RenderAreaPolicy::Rect rect) {
+    return {rect.left, rect.top, rect.right, rect.bottom};
+}
+std::array<D3D12_RECT, AmdGpu::NUM_VIEWPORTS>
+ClipScissors(const std::array<D3D12_RECT, AmdGpu::NUM_VIEWPORTS>& scissors, u32 viewport_count,
+             const RenderAreaPolicy::Extent& area) {
+    auto clipped = scissors;
+    const u32 count = std::min(viewport_count, static_cast<u32>(clipped.size()));
+    for (u32 viewport = 0; viewport < count; ++viewport) {
+        const auto& source = scissors[viewport];
+        const auto rect = RenderAreaPolicy::ClipToExtent(
+            {source.left, source.top, source.right, source.bottom}, area);
+        clipped[viewport] = ToD3D12Rect(rect);
+    }
+    return clipped;
+}
+bool HasExclusiveAttachmentRanges(const ResourceCache& resources, const ImageCache::Image& image,
+                                  std::span<const ResourceCache::Range> image_ranges,
+                                  std::span<const ResourceCache::Range> cpu_ranges,
+                                  std::span<const ResourceCache::Range> gpu_ranges = {}) {
+    const auto exclusive = [&](VAddr address, u64 size) {
+        const auto overlaps = [&](const auto& range) {
+            return resources.Aliases(address, size, range.address, range.size);
+        };
+        return std::ranges::count_if(image_ranges, overlaps) == 1 &&
+               std::ranges::none_of(cpu_ranges, overlaps) &&
+               std::ranges::none_of(gpu_ranges, overlaps);
+    };
+    return exclusive(image.info.guest_address, image.info.guest_size) &&
+           (!image.has_stencil || exclusive(image.info.stencil_addr, image.info.stencil_size));
+}
+
 constexpr char StencilShader[] = R"(
 RWByteAddressBuffer Values : register(u0,space101);
 cbuffer StencilConfig : register(b0,space101) { uint pitch, operation, refs, write_mask; };
@@ -75,8 +176,7 @@ void main(float4 position : SV_Position) {
     }
 }
 )";
-template <typename T, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type>
-struct alignas(void*) PipelinePart {
+template <typename T, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type> struct alignas(void*) PipelinePart {
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{Type};
     T value;
     PipelinePart(const T& data) : value{data} {}
@@ -277,13 +377,36 @@ u64 CommandRuntime::GsInvocations(D3D_PRIMITIVE_TOPOLOGY topology, u64 count) {
     }
 }
 void CommandRuntime::Draw(const DrawRequest& request) {
+    if (request.count && request.instances) {
+        const bool depth_observable = RasterizerLogic::DepthTestCanObserveFragmentDepth(
+            request.depth.DepthEnable != FALSE && request.depth_image.has_value(),
+            request.depth.DepthFunc == D3D12_COMPARISON_FUNC_ALWAYS,
+            request.depth.DepthFunc == D3D12_COMPARISON_FUNC_NEVER,
+            request.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO);
+        const bool depth_clip_enabled = request.rasterizer.DepthClipEnable != FALSE;
+        const bool depth_bias_enabled = request.rasterizer.DepthBias != 0 ||
+                                        request.rasterizer.DepthBiasClamp != 0.0f ||
+                                        request.rasterizer.SlopeScaledDepthBias != 0.0f;
+        bool fragment_writes_depth{};
+        if (!request.rasterizer_discard && !request.guest_depth_clamp_enabled && depth_observable &&
+            depth_clip_enabled && !depth_bias_enabled && !request.fragment.code.empty()) {
+            const auto fragment = shaders.Translate(request.fragment, request.fragment_runtime);
+            fragment_writes_depth = fragment->shader.info.stores.Get(Shader::IR::Attribute::Depth);
+        }
+        if (RasterizerLogic::RequiresDepthClampFailClosedGuard(
+                request.guest_depth_clamp_enabled, depth_clip_enabled, depth_observable,
+                fragment_writes_depth, depth_bias_enabled, request.rasterizer_discard))
+            throw std::runtime_error(
+                "Guest disables depth clamp for a D3D12 draw whose depth test can observe "
+                "out-of-range fragment depth; D3D12 cannot disable Output Merger depth clamping");
+    }
     ProfileSample(profile, "runtime_draw", 128, [&] { DrawImpl(request); });
 }
 void CommandRuntime::DrawDepthGated(const DrawRequest& request) {
     std::scoped_lock lock{mutex};
     if (!request.count || !request.instances)
         return;
-    if (request.point_fill || request.line_expand ||
+    if (request.point_fill || request.point_expand || request.line_expand ||
         std::ranges::any_of(request.faces,
                             [](const auto& face) { return face.point_fill || face.line_expand; }))
         throw std::runtime_error("Depth-result color gating requires unexpanded rasterization");
@@ -410,7 +533,8 @@ void CommandRuntime::DrawDepthGated(const DrawRequest& request) {
                     throw std::runtime_error(
                         "D3D12 logic operation must be shared by all F13 color targets");
                 const auto format =
-                    GetLogicOpFormat(ConvertFormat(replay.colors[bound].pixel_format));
+                    GetLogicOpFormat(ConvertFormat(replay.colors[bound].pixel_format),
+                                     GetLogicOpPackedFormat(replay.colors[bound].pixel_format));
                 u8 components{};
                 for (u32 component = 0; component < 4; ++component)
                     if (format.bits[component])
@@ -439,6 +563,21 @@ void CommandRuntime::DrawClearOnly(const DrawRequest& request) {
     for (u32 bound = 0; bound < request.colors.size(); ++bound) {
         if (request.colors[bound].num_samples != request.samples || request.color_slots[bound] >= 8)
             throw std::runtime_error("Invalid D3D12 clear-only color attachment");
+        const auto& info = request.colors[bound];
+        if (info.pixel_format == vk::Format::eA2B10G10R10SintPack32 && request.samples > 1) {
+            const PackedImageCapabilities::A2SintRenderTargetUse usage{
+                .format_is_a2_sint = true,
+                .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                .samples = request.samples,
+                .depth_enabled =
+                    bool(request.depth_image) || request.clear_depth || request.clear_stencil,
+                .alpha_to_coverage_enabled = request.alpha_to_coverage,
+            };
+            if (!PackedImageCapabilities::CanUseA2SintRenderTarget(usage))
+                throw std::runtime_error(
+                    "D3D12 A2 SINT multisample clears require a standalone 2D color target "
+                    "without depth/stencil or alpha-to-coverage");
+        }
     }
     if (request.depth_image && request.depth_image->num_samples != request.samples)
         throw std::runtime_error("D3D12 clear-only depth sample counts do not match");
@@ -485,25 +624,39 @@ void CommandRuntime::DrawClearOnly(const DrawRequest& request) {
     for (const auto& buffer : request.color_clear_buffers)
         if (buffer.info.fast_clear && buffer.cmask_base_address)
             image_ranges.push_back({buffer.CmaskAddress(), CmaskBytes(buffer)});
+    const bool raw_image_overlap =
+        images.HasDirtyImages() && std::ranges::any_of(image_ranges, [&](const auto& range) {
+            return resources.HasPendingWrites(range.address, range.size);
+        });
     SynchronizeBuffers(image_ranges, true);
+    const ImageCache::ImageMigration migrate_clear_attachment =
+        [&](ImageCache::Image& source, ImageCache::Image& destination) {
+            return source.info.props.is_depth == destination.info.props.is_depth &&
+                   !raw_image_overlap &&
+                   HasExclusiveAttachmentRanges(resources, destination, image_ranges, cpu_ranges) &&
+                   MigrateResidentImage(source, destination);
+        };
 
     std::array<ImageCache::Image*, 8> colors{};
     for (u32 bound = 0; bound < request.colors.size(); ++bound) {
         const auto& info = request.colors[bound];
         const u32 slot = request.color_slots[bound];
-        colors[slot] = &images.GetImage(info, ConvertFormat(info.pixel_format),
+        colors[slot] = &images.GetImage(info, ConvertImageFormat(info.pixel_format),
                                         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                                        request.color_base_slice[bound]);
+                                        request.color_base_slice[bound], 0, false, 15, false, false,
+                                        false, false, migrate_clear_attachment);
     }
     ImageCache::Image* depth{};
     if (request.depth_image) {
-        depth =
-            &images.GetImage(*request.depth_image, ConvertFormat(request.depth_image->pixel_format),
-                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, request.depth_base_layer);
+        depth = &images.GetImage(
+            *request.depth_image, ConvertImageFormat(request.depth_image->pixel_format),
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, request.depth_base_layer, 0, false, 15, false,
+            false, false, false, migrate_clear_attachment);
         if ((request.clear_stencil && !depth->has_stencil) ||
             (request.clear_depth && !depth->has_depth))
             throw std::runtime_error("D3D12 clear-only operation requires a missing depth plane");
     }
+    const auto render_area = GetRenderArea(colors, depth);
     const auto synchronize_sample_positions = [&](ImageCache::Image* image) {
         if (!image || !image->msaa)
             return;
@@ -530,9 +683,7 @@ void CommandRuntime::DrawClearOnly(const DrawRequest& request) {
     buffer_commands_open = true;
     struct BufferScope {
         bool& open;
-        ~BufferScope() {
-            open = false;
-        }
+        ~BufferScope() { open = false; }
     } buffer_scope{buffer_commands_open};
     RecordingGuard recording{*this};
     for (auto* color : colors) {
@@ -546,35 +697,14 @@ void CommandRuntime::DrawClearOnly(const DrawRequest& request) {
         depth->sample_positions = request.sample_positions;
         images.Upload(*depth, commands.Get(), request.depth_read_address,
                       request.stencil_read_address);
-        images.Barrier(*depth, commands.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
         const bool clear_depth = request.clear_depth && depth->has_depth;
         const bool clear_stencil = request.clear_stencil && depth->has_stencil;
-        const bool readonly_clear =
-            (clear_depth || clear_stencil) && request.dsv_flags != D3D12_DSV_FLAG_NONE;
-        D3D12_DEPTH_STENCIL_VIEW_DESC view{};
-        view.Format =
-            depth->has_stencil ? depth->dsv_format : ConvertFormat(depth->info.pixel_format);
-        view.Flags = readonly_clear ? D3D12_DSV_FLAG_NONE : request.dsv_flags;
-        if (request.samples > 1) {
-            view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-            view.Texture2DMSArray = {0, depth->native_layers};
-        } else {
-            view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-            view.Texture2DArray = {0, 0, depth->native_layers};
-        }
-        const auto depth_view = depth_descriptors.Cpu(0);
-        device.Device()->CreateDepthStencilView(depth->Native(), &view, depth_view);
-        if (clear_depth || clear_stencil) {
-            const D3D12_CLEAR_FLAGS flags =
-                (clear_depth ? D3D12_CLEAR_FLAG_DEPTH : D3D12_CLEAR_FLAGS(0)) |
-                (clear_stencil ? D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAGS(0));
-            commands->ClearDepthStencilView(depth_view, flags, request.depth_clear,
-                                            static_cast<UINT8>(request.stencil_clear), 0, nullptr);
-        }
-        if (readonly_clear) {
-            view.Flags = request.dsv_flags;
-            device.Device()->CreateDepthStencilView(depth->Native(), &view, depth_view);
-        }
+        const auto format =
+            depth->has_stencil ? depth->dsv_format : ConvertImageFormat(depth->info.pixel_format);
+        RecordDepthStencilClear(images, *depth, device.Device(), commands.Get(),
+                                depth_descriptors.Cpu(2), format, clear_depth, clear_stencil,
+                                request.depth_clear, static_cast<UINT8>(request.stencil_clear),
+                                render_area);
         depth->written |= clear_depth;
         depth->stencil_written |= clear_stencil;
     }
@@ -603,6 +733,23 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         });
     const bool has_attachment_clear =
         request.clear_depth || request.clear_stencil || has_color_clear;
+    bool depth_bounds_supported{};
+    if (draw_enabled && request.depth_bounds) {
+        if (!std::isfinite(request.bounds_min) || !std::isfinite(request.bounds_max))
+            throw std::runtime_error("Guest depth bounds require finite endpoints");
+        D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
+        depth_bounds_supported = !FAILED(device.Device()->CheckFeatureSupport(
+                                     D3D12_FEATURE_D3D12_OPTIONS2, &options, sizeof(options))) &&
+                                 options.DepthBoundsTestSupported;
+        if (!depth_bounds_supported)
+            throw std::runtime_error("Guest depth bounds requires native stored-depth testing");
+    }
+    const bool native_depth_stencil_path =
+        request.depth_image && request.depth_image->props.is_depth &&
+        IsImage2D(request.depth_image->type) && !request.depth_image->props.is_volume &&
+        request.depth_image->num_samples == request.samples &&
+        (!request.depth_bounds || depth_bounds_supported) && !request.depth_gated &&
+        request.faces.empty();
     if (draw_enabled) {
         if (request.colors.size() > 8 || request.color_slots.size() != request.colors.size())
             throw std::runtime_error("Invalid D3D12 color targets before logic-op preflight");
@@ -612,7 +759,9 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         for (const auto slot : request.color_slots) {
             if (slot >= 8)
                 throw std::runtime_error("Invalid logic operation target slot");
-            const auto& target = request.blend.RenderTarget[slot];
+            const auto blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+                request.blend.IndependentBlendEnable != FALSE, slot);
+            const auto& target = request.blend.RenderTarget[blend_slot];
             if (!target.LogicOpEnable) {
                 has_non_logic_target = true;
                 continue;
@@ -636,6 +785,116 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                          "R32G32B32A32_UINT RTV support");
         }
     }
+    if (draw_enabled) {
+        const bool has_a2_snorm_output = [&] {
+            for (u32 bound = 0; bound < request.colors.size(); ++bound) {
+                const u32 slot = request.color_slots[bound];
+                if (slot >= 8)
+                    throw std::runtime_error("Invalid D3D12 A2 SNORM MRT target slot");
+                const u32 blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+                    request.blend.IndependentBlendEnable != FALSE, slot);
+                if (request.colors[bound].pixel_format == vk::Format::eA2B10G10R10SnormPack32 &&
+                    !request.blend.RenderTarget[blend_slot].LogicOpEnable)
+                    return true;
+            }
+            return false;
+        }();
+        if (has_a2_snorm_output) {
+            u32 active_slots{};
+            u32 packed_slots{};
+            bool packed_targets_valid = true;
+            bool all_targets_sample_count_matches = true;
+            bool all_targets_disable_blend = true;
+            bool all_targets_disable_logic_op = true;
+            bool no_target_aliases = true;
+            const bool depth_enabled = bool(request.depth_image) || request.depth.DepthEnable ||
+                                       request.depth.StencilEnable || request.depth_bounds ||
+                                       request.clear_depth || request.clear_stencil ||
+                                       request.dsv_flags != D3D12_DSV_FLAG_NONE;
+            for (u32 bound = 0; bound < request.colors.size(); ++bound) {
+                const auto& info = request.colors[bound];
+                const u32 slot = request.color_slots[bound];
+                const u32 blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+                    request.blend.IndependentBlendEnable != FALSE, slot);
+                const auto& target = request.blend.RenderTarget[blend_slot];
+                active_slots |= 1u << slot;
+                all_targets_sample_count_matches &= info.num_samples == request.samples;
+                all_targets_disable_blend &= target.BlendEnable == FALSE;
+                all_targets_disable_logic_op &= target.LogicOpEnable == FALSE;
+                no_target_aliases &= info.guest_address != 0 && info.guest_size != 0;
+                for (u32 previous = 0; previous < bound; ++previous) {
+                    const auto& other = request.colors[previous];
+                    if (resources.Aliases(info.guest_address, info.guest_size, other.guest_address,
+                                          other.guest_size))
+                        no_target_aliases = false;
+                }
+                if (request.depth_image) {
+                    const auto aliases_depth_range = [&](VAddr address, u64 size) {
+                        return address && size &&
+                               resources.Aliases(info.guest_address, info.guest_size, address,
+                                                 size);
+                    };
+                    const auto& depth_info = *request.depth_image;
+                    if (aliases_depth_range(depth_info.guest_address, depth_info.guest_size) ||
+                        aliases_depth_range(depth_info.stencil_addr, depth_info.stencil_size) ||
+                        aliases_depth_range(request.depth_read_address, depth_info.guest_size) ||
+                        aliases_depth_range(request.stencil_read_address, depth_info.stencil_size))
+                        no_target_aliases = false;
+                }
+                if (info.pixel_format != vk::Format::eA2B10G10R10SnormPack32 ||
+                    target.LogicOpEnable)
+                    continue;
+                packed_slots |= 1u << slot;
+                const PackedImageCapabilities::A2SnormRenderTargetUse packed_use{
+                    .format_is_a2_snorm = true,
+                    .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                    .samples = info.num_samples,
+                    .render_target_enabled = true,
+                    .codec_available = true,
+                    .blending_enabled = target.BlendEnable != FALSE,
+                    .logic_op_enabled = target.LogicOpEnable != FALSE,
+                    .depth_enabled = depth_enabled,
+                    .native_depth_stencil_path = native_depth_stencil_path,
+                    .depth_bounds_enabled = request.depth_bounds,
+                    .depth_bounds_supported = depth_bounds_supported,
+                    .unordered_access = false,
+                    .alpha_to_coverage_enabled = request.alpha_to_coverage,
+                    .has_color_writes = target.RenderTargetWriteMask != 0,
+                };
+                packed_targets_valid &=
+                    PackedImageCapabilities::CanUseA2SnormRenderTarget(packed_use);
+            }
+            const PackedImageCapabilities::A2SnormMrtUse mrt_use{
+                .color_count = static_cast<u32>(request.colors.size()),
+                .active_slots = active_slots,
+                .packed_slots = packed_slots,
+                .samples = request.samples,
+                .packed_targets_valid = packed_targets_valid,
+                .all_targets_sample_count_matches = all_targets_sample_count_matches,
+                .all_targets_disable_blend = all_targets_disable_blend,
+                .all_targets_disable_logic_op = all_targets_disable_logic_op,
+                .no_target_aliases = no_target_aliases,
+                .depth_enabled = depth_enabled,
+                .native_depth_stencil_path = native_depth_stencil_path,
+                .depth_bounds_enabled = request.depth_bounds,
+                .depth_bounds_supported = depth_bounds_supported,
+                .unordered_access = false,
+                .alpha_to_coverage_enabled = request.alpha_to_coverage,
+                .supported_draw_path =
+                    !request.depth_gated && request.faces.empty() &&
+                    (request.color_clear_buffers.empty() ||
+                     request.color_clear_buffers.size() == request.colors.size()),
+            };
+            if (!PackedImageCapabilities::CanUseA2SnormMrt(mrt_use))
+                throw std::runtime_error(
+                    "D3D12 packed A2 SNORM MRT requires dense unique slots, non-aliasing 2D "
+                    "targets with matching supported sample counts, a nonzero packed write mask "
+                    "and no blending, "
+                    "logic-op, depth-gated/face replay, UAV or alpha-to-coverage; native DSV "
+                    "sample count must match and its ranges must be disjoint from every color "
+                    "target");
+        }
+    }
     const auto draw_clear_only = [&] {
         DrawRequest clear_request = request;
         clear_request.count = 0;
@@ -650,6 +909,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         clear_request.sample_iterations = 1;
         clear_request.alpha_to_coverage = false;
         clear_request.point_fill = false;
+        clear_request.point_expand = false;
         clear_request.line_expand = false;
         clear_request.rectangles = false;
         clear_request.quad_expansion = false;
@@ -684,26 +944,76 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             "D3D12 command runtime requires recreation after recording failure");
     if (!draw_enabled && !has_attachment_clear)
         return;
-    if (draw_enabled && !CanUseNativeViewportIndexPath(
-                            request.viewport_index_enabled, request.geometry.has_value(),
-                            shaders.SupportsViewportIndexFromAnyShaderWithoutGSEmulation()))
-        throw std::runtime_error("Guest viewport index from VS/domain requires D3D12 OPTIONS "
-                                 "support without a geometry shader");
-    if ((!request.faces.empty() || request.flat_last || request.viewport_transform) &&
-        !request.geometry && !request.hull &&
-        (request.topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ ||
-         request.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
-         request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ ||
-         request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ))
+    const bool native_raster_index = shaders.SupportsViewportIndexFromAnyShaderWithoutGSEmulation();
+    const bool tessellated_raster_input =
+        request.hull && request.domain &&
+        request.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    const bool raster_input_has_adjacency =
+        request.topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ ||
+        request.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
+        request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ ||
+        request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+    const bool vertex_raster_input =
+        !request.hull && !request.domain &&
+        (request.topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ||
+         request.topology == D3D_PRIMITIVE_TOPOLOGY_LINELIST ||
+         request.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
+         request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
+         request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || raster_input_has_adjacency);
+    const bool ordered_raster_replay =
+        !request.faces.empty() || request.flat_last || request.viewport_transform;
+    const bool expanded_face_replay = std::ranges::any_of(
+        request.faces, [](const auto& face) { return face.point_fill || face.line_expand; });
+    const bool route_point_expansion =
+        request.point_expand && !ordered_raster_replay &&
+        (request.topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST ||
+         (tessellated_raster_input &&
+          request.domain_runtime.sw.tes.tess_topology == AmdGpu::TessellationTopology::Point));
+    const auto tessellated_output = tessellated_raster_input
+                                        ? request.domain_runtime.sw.tes.tess_topology
+                                        : AmdGpu::TessellationTopology::Point;
+    // Do not use the edge's leading vertex for a polygon already decomposed to lines.
+    const bool intact_raster_triangle =
+        !request.line_primitive &&
+        ((vertex_raster_input && request.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) ||
+         (tessellated_raster_input &&
+          (tessellated_output == AmdGpu::TessellationTopology::TriangleCw ||
+           tessellated_output == AmdGpu::TessellationTopology::TriangleCcw)));
+    const bool input_is_line =
+        request.line_primitive &&
+        ((vertex_raster_input && request.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE) ||
+         (tessellated_raster_input && tessellated_output == AmdGpu::TessellationTopology::Line));
+    const bool route_line_expansion =
+        request.line_expand && !ordered_raster_replay && (input_is_line || intact_raster_triangle);
+    const bool route_polygon_points = request.point_fill && !ordered_raster_replay &&
+                                      intact_raster_triangle && !raster_input_has_adjacency;
+    const bool allow_raster_index_routing =
+        (vertex_raster_input || tessellated_raster_input) && !request.geometry &&
+        !request.rectangles && !request.quad_expansion &&
+        (!request.point_fill || route_polygon_points) &&
+        (!request.point_expand || route_point_expansion) &&
+        (!request.line_expand || route_line_expansion) && !request.depth_gated &&
+        !expanded_face_replay && (!ordered_raster_replay || !raster_input_has_adjacency);
+    const bool rectangle_expansion = request.rectangles || request.quad_expansion;
+    const bool allow_rectangle_index_routing =
+        rectangle_expansion && vertex_raster_input && !request.geometry && !ordered_raster_replay &&
+        !request.point_fill && !request.point_expand && !request.line_expand &&
+        !request.depth_gated && std::ranges::none_of(request.strmout, [](const auto& slot) {
+            return slot.address && slot.size;
+        });
+    if (draw_enabled && !allow_raster_index_routing && !allow_rectangle_index_routing &&
+        !CanUseViewportIndexPath(request.viewport_index_enabled, request.geometry.has_value(),
+                                 false, native_raster_index))
+        throw std::runtime_error("Guest viewport index requires native D3D12 support for this "
+                                 "expansion or replay configuration");
+    if (ordered_raster_replay && !request.geometry && !request.hull && raster_input_has_adjacency)
         throw std::runtime_error(
             "Ordered raster capture requires adjacency index compaction without guest GS");
     const bool stencil_replay = std::ranges::any_of(request.faces, [](const auto& face) {
         return face.stencil && face.depth.StencilWriteMask != 0;
     });
-    const bool expanded_stencil_replay = request.point_fill || request.line_expand ||
-                                         std::ranges::any_of(request.faces, [](const auto& face) {
-                                             return face.point_fill || face.line_expand;
-                                         });
+    const bool expanded_stencil_replay =
+        request.point_fill || request.point_expand || request.line_expand || expanded_face_replay;
     if (stencil_replay && !ManualStencil::SupportsSingleSampleRasterReplay(
                               request.samples, request.alpha_to_coverage, expanded_stencil_replay,
                               request.sample_shading || request.sample_iterations > 1))
@@ -724,7 +1034,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     if (stencil_replay && !stencil_tests_enabled)
         throw std::runtime_error("Ordered stencil state requires enabled stencil testing");
     if (RasterizerLogic::RequiresOriginalPrimitiveDepthBias(
-            request.depth.DepthEnable != FALSE, request.point_fill || request.line_expand,
+            request.depth.DepthEnable != FALSE,
+            request.point_fill || request.point_expand || request.line_expand,
             request.rasterizer.DepthBias, request.rasterizer.SlopeScaledDepthBias))
         throw std::runtime_error(
             "Expanded primitive bias requires original-primitive bias lowering");
@@ -835,9 +1146,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         auto& context = NextContext(writes, reads);
         struct Scope {
             bool& active;
-            ~Scope() {
-                active = false;
-            }
+            ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
         context.DrawImpl(request);
@@ -851,6 +1160,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     if (!std::has_single_bit(request.samples) || request.samples > 16 ||
         request.colors.size() > 8 || request.color_slots.size() != request.colors.size() ||
         request.color_base_slice.size() != request.colors.size() ||
+        (!request.color_clear_buffers.empty() &&
+         request.color_clear_buffers.size() != request.colors.size()) ||
         ((request.depth.DepthEnable || request.depth.StencilEnable || request.depth_bounds) &&
          !request.depth_image) ||
         ((request.clear_depth || request.clear_stencil) && !request.depth_image) ||
@@ -862,11 +1173,17 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         (!request.converted_indices.empty() && request.count != request.converted_indices.size()) ||
         request.hull.has_value() != request.domain.has_value())
         throw std::runtime_error("Invalid or unsupported D3D12 guest graphics state");
-    if (request.depth_bounds &&
-        !RasterizerLogic::IsDepthRangeWithinZeroToOne(request.bounds_min, request.bounds_max))
-        throw std::runtime_error("Guest depth bounds require an ordered range within [0,1]");
+    RasterizerLogic::DepthBoundsRange native_depth_bounds{};
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> depth_bounds_commands;
     if (request.depth_bounds) {
+        // Only normalize to the representable domain of a true UNORM depth
+        // target. The D16S8 emulation may have a floating-point DSV backing.
+        const bool unorm = request.depth_image->pixel_format == vk::Format::eD16Unorm;
+        const auto range =
+            RasterizerLogic::NativeDepthBounds(request.bounds_min, request.bounds_max, unorm);
+        if (!range)
+            throw std::runtime_error("Guest depth bounds are not representable by this D3D12 path");
+        native_depth_bounds = *range;
         D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
         if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options,
                                                         sizeof(options))) ||
@@ -956,7 +1273,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         });
         if (feedback && request.converted_indices_require_static_restart)
             throw std::runtime_error(
-                "D3D12 adjacency-list restart conversion requires static index boundaries");
+                "D3D12 primitive restart conversion requires static index boundaries");
         if (feedback) {
             if (request.indirect)
                 throw GpuDrawFallback{};
@@ -1014,28 +1331,55 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     });
     std::array<DXGI_FORMAT, 8> logic_formats{};
     std::array<u32, 8> logic_masks{};
+    std::array<LogicOpPackedFormat, 8> logic_packed_formats{};
+    std::array<DXGI_FORMAT, 8> packed_output_formats{};
+    std::array<u32, 8> packed_output_masks{};
+    std::array<LogicOpPackedFormat, 8> packed_output_packed_formats{};
+    std::array<bool, 8> packed_a2_snorm_outputs{};
+    std::array<u8, 8> a2_snorm_mrt_guest_masks{};
+    u32 a2_snorm_mrt_active_slots{};
+    u32 a2_snorm_mrt_packed_slots{};
     for (u32 bound = 0; bound < request.colors.size(); ++bound) {
         const auto slot = request.color_slots[bound];
         if (slot >= 8)
             throw std::runtime_error("Invalid logic operation target slot");
-        const auto format = ConvertFormat(request.colors[bound].pixel_format);
-        if (request.blend.RenderTarget[slot].LogicOpEnable) {
+        const auto format = ConvertImageFormat(request.colors[bound].pixel_format);
+        const auto blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+            request.blend.IndependentBlendEnable != FALSE, slot);
+        const auto& blend_target = request.blend.RenderTarget[blend_slot];
+        a2_snorm_mrt_active_slots |= 1u << slot;
+        a2_snorm_mrt_guest_masks[slot] = static_cast<u8>(blend_target.RenderTargetWriteMask);
+        if (request.colors[bound].pixel_format == vk::Format::eA2B10G10R10SnormPack32 &&
+            !blend_target.LogicOpEnable)
+            a2_snorm_mrt_packed_slots |= 1u << slot;
+        if (blend_target.LogicOpEnable) {
             logic_formats[slot] = format;
-            logic_masks[slot] = request.blend.RenderTarget[slot].RenderTargetWriteMask;
+            logic_masks[slot] = blend_target.RenderTargetWriteMask;
+            packed_output_formats[slot] = format;
+            packed_output_masks[slot] = logic_masks[slot];
+            logic_packed_formats[slot] = GetLogicOpPackedFormat(request.colors[bound].pixel_format);
+            packed_output_packed_formats[slot] = logic_packed_formats[slot];
+        } else if (draw_enabled &&
+                   request.colors[bound].pixel_format == vk::Format::eA2B10G10R10SnormPack32) {
+            packed_a2_snorm_outputs[slot] = true;
+            packed_output_formats[slot] = DXGI_FORMAT_R32G32B32A32_UINT;
+            packed_output_masks[slot] = blend_target.RenderTargetWriteMask;
+            packed_output_packed_formats[slot] = LogicOpPackedFormat::A2B10G10R10Snorm;
         }
     }
     std::optional<CompiledShader> fragment;
     std::optional<CompiledShader> geometry;
     std::shared_ptr<const ShaderBinary> rectangle;
     std::shared_ptr<const ShaderBinary> point_fill;
+    std::shared_ptr<const ShaderBinary> point_expand;
     std::shared_ptr<const ShaderBinary> line_expand;
     stages.push_back(&vertex);
     auto end_bindings = vertex.end_bindings;
     const bool direct_rectangle_viewport =
         request.rectangles && request.viewport_transform && request.viewport_count == 1 &&
         !request.viewport_index_enabled && !request.geometry && !domain && !request.flat_last &&
-        request.faces.empty() && !request.point_fill && !request.line_expand &&
-        !request.rectangle_points &&
+        request.faces.empty() && !request.point_fill && !request.point_expand &&
+        !request.line_expand && !request.rectangle_points &&
         (!translated_fragment ||
          !translated_fragment->shader.info.loads.GetAny(Shader::IR::Attribute::PrimitiveId));
     const bool capture_geometry =
@@ -1044,7 +1388,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                          (request.geometry || domain ||
                           (request.line_expand && request.line_pattern_scale > 0 &&
                            request.line_pattern != u16(0xffff))) &&
-                             (request.point_fill || request.line_expand));
+                             (request.point_fill || request.point_expand || request.line_expand));
     if (request.geometry) {
         geometry.emplace(compile_stage(std::move(translated_geometry), end_bindings,
                                        !request.viewport_transform && request.flip_y, false, false,
@@ -1076,37 +1420,46 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         return AmdGpu::GsOutputPrimitiveType::TriangleStrip;
     }();
     const u32 replay_vertices = output_primitive == AmdGpu::GsOutputPrimitiveType::TriangleStrip ? 3
-                                : output_primitive == AmdGpu::GsOutputPrimitiveType::LineStrip   ? 2
+                                : output_primitive == AmdGpu::GsOutputPrimitiveType::LineStrip ? 2
                                                                                                : 1;
-    const std::string replay_input = replay_vertices == 3   ? "triangle"
-                                     : replay_vertices == 2 ? "line"
-                                                            : "point";
-    const std::string replay_stream = replay_vertices == 3   ? "TriangleStream"
-                                      : replay_vertices == 2 ? "LineStream"
-                                                             : "PointStream";
+    ShaderCache::RasterIndexShaders raster_routing;
+    const auto& raster_producer = domain ? *domain : vertex;
+    if (draw_enabled && rectangle_expansion &&
+        (request.viewport_index_enabled ||
+         vertex.info.stores.Get(Shader::IR::Attribute::RenderTargetIndex))) {
+        if (!allow_rectangle_index_routing || capture_geometry)
+            throw std::runtime_error(
+                "D3D12 rectangle/quad indexed rasterization requires direct expansion");
+        // The expansion GS is already present. Route VS exports through ordinary
+        // varyings and restore the system values there, on both capability tiers.
+        raster_routing.producer =
+            shaders.RemapRasterIndexProducer(*vertex.binary, vertex.info.sw_stage);
+    }
+    if (draw_enabled && !native_raster_index && allow_raster_index_routing &&
+        (request.viewport_index_enabled ||
+         raster_producer.info.stores.Get(Shader::IR::Attribute::RenderTargetIndex))) {
+        // Only PSO bytecode changes; resource bindings still come from the original stages.
+        if ((route_polygon_points || route_point_expansion || route_line_expansion) &&
+            !capture_geometry) {
+            raster_routing.producer = shaders.RemapRasterIndexProducer(
+                *raster_producer.binary, raster_producer.info.sw_stage);
+        } else {
+            raster_routing = shaders.CompileRasterIndexRouting(
+                *raster_producer.binary, raster_producer.info.sw_stage, output_primitive,
+                raster_input_has_adjacency);
+        }
+    }
     auto last_stage = geometry ? geometry->binary : domain ? domain->binary : vertex.binary;
     std::shared_ptr<const ShaderBinary> face_capture_shader;
     const bool capture_primitive_id =
-        (!request.faces.empty() || request.flat_last || request.viewport_transform) && !geometry &&
-        !request.rectangles && !request.quad_expansion;
-    if (capture_primitive_id) {
-        const auto input = shaders.OutputInterface(*last_stage);
-        auto output = input;
-        const auto name = output.find("SPIRV_Cross_Output");
-        output.replace(name, 18, "Capture_Output");
-        output.insert(output.find("};"), "uint capture_primitive : SV_PrimitiveID;\n");
-        std::string source = input + output + "[maxvertexcount(" + std::to_string(replay_vertices) +
-                             ")] void main(" + replay_input + " SPIRV_Cross_Output input[" +
-                             std::to_string(replay_vertices) +
-                             "], uint primitive : SV_PrimitiveID, inout " + replay_stream +
-                             "<Capture_Output> stream) { for(uint i=0;i<" +
-                             std::to_string(replay_vertices) + ";++i) { Capture_Output value;\n";
-        const auto fields = shaders.StageOutputs(*last_stage);
-        for (u32 field = 0; field < fields.size(); ++field)
-            source +=
-                "value.p" + std::to_string(field) + " = input[i].p" + std::to_string(field) + ";\n";
-        source += "value.capture_primitive = primitive; stream.Append(value); } }\n";
-        face_capture_shader = shaders.CompileHelperHlsl(source, Shader::SwStage::Geometry);
+        (ordered_raster_replay || ((request.point_fill || request.point_expand) && domain)) &&
+        !geometry && !request.rectangles && !request.quad_expansion;
+    if (capture_primitive_id || (capture_geometry && raster_routing.geometry)) {
+        // The routing GS already exports the original primitive ID and both
+        // raster indices. Use it to capture once, not as an extra guest pass.
+        face_capture_shader = raster_routing.geometry
+                                  ? raster_routing.geometry
+                                  : shaders.CompilePrimitiveCapture(*last_stage, output_primitive);
         last_stage = face_capture_shader;
     }
     if (request.rectangles || request.quad_expansion) {
@@ -1125,7 +1478,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                               ? ShaderCache::RectangleMode::Wireframe
                               : ShaderCache::RectangleMode::Fill;
         rectangle = shaders.CompileRectangle(*vertex.binary, request.fragment_runtime.hw.fs,
-                                             request.flat_last, mode, direct_rectangle_viewport);
+                                             request.flat_last, mode, direct_rectangle_viewport,
+                                             bool(raster_routing.producer));
         if (!request.faces.empty()) {
             auto source = rectangle->hlsl;
             const auto maximum = source.find("maxvertexcount(4)");
@@ -1216,9 +1570,22 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             }
         }
     if (request.point_fill) {
-        point_fill = shaders.CompilePointFill(expansion_source, request.point_keep_front,
-                                              request.rasterizer.FrontCounterClockwise != 0,
-                                              request.point_cull, &request.fragment_runtime.hw.fs);
+        point_fill =
+            shaders.CompilePointFill(expansion_source, request.point_keep_front,
+                                     request.rasterizer.FrontCounterClockwise != 0,
+                                     request.point_cull, &request.fragment_runtime.hw.fs, false,
+                                     capture_geometry, route_polygon_points && !capture_geometry,
+                                     capture_geometry ? nullptr : raster_routing.producer.get());
+    }
+    if (request.point_expand) {
+        std::array<f32, 32> viewport_dims{};
+        for (u32 i = 0; i < request.viewports.size(); ++i) {
+            viewport_dims[i * 2] = request.viewports[i].Width;
+            viewport_dims[i * 2 + 1] = request.viewports[i].Height;
+        }
+        point_expand = shaders.CompilePointExpand(
+            expansion_source, viewport_dims, request.rasterizer.DepthClipEnable != 0,
+            capture_geometry, capture_geometry ? nullptr : raster_routing.producer.get());
     }
     if (request.line_expand) {
         const auto& source_binary = expansion_source;
@@ -1245,13 +1612,36 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             request.line_width, request.line_pattern, request.line_pattern_repeat,
             request.line_pattern_msb, request.line_pattern_scale, request.line_viewport_dims,
             request.line_cull, capture_geometry, false, line_linear, line_flat,
-            request.rasterizer.DepthClipEnable != 0);
+            request.rasterizer.DepthClipEnable != 0, capture_geometry,
+            capture_geometry ? nullptr : raster_routing.producer.get());
     }
     auto blend = request.blend;
-    const u32 alpha_guest_slot = request.color_slots.size() == 1 ? request.color_slots[0] : 0;
     const auto blend_state_slot = [&](u32 guest_slot) {
         return blend.IndependentBlendEnable ? guest_slot : 0;
     };
+    if (request.colors.size() != request.color_slots.size())
+        throw std::runtime_error("D3D12 color target metadata and slots do not match");
+    for (u32 target_index = 0; target_index < request.color_slots.size(); ++target_index) {
+        const u32 slot = request.color_slots[target_index];
+        if (slot >= 8)
+            throw std::runtime_error("D3D12 color target slot exceeds blend-state capacity");
+        const auto format = ConvertImageFormat(request.colors[target_index].pixel_format);
+        if (!IsPackedRgb16DxgiFormat(format) ||
+            !blend.RenderTarget[blend_state_slot(slot)].BlendEnable)
+            continue;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        const HRESULT result = device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                    &support, sizeof(support));
+        const PackedImageCapabilities::DeviceSupport capabilities{
+            .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+            .blendable = (support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0,
+        };
+        if (FAILED(result) ||
+            !PackedImageCapabilities::Supports(
+                capabilities, PackedImageCapabilities::Usage::BlendableRenderTarget))
+            throw std::runtime_error(
+                "D3D12 packed RGB16 blending requires a blendable render-target format");
+    }
     const auto is_alpha_factor = [](D3D12_BLEND factor) {
         return factor == D3D12_BLEND_ALPHA_FACTOR || factor == D3D12_BLEND_INV_ALPHA_FACTOR;
     };
@@ -1275,88 +1665,258 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 else if (*factor == D3D12_BLEND_INV_ALPHA_FACTOR)
                     *factor = D3D12_BLEND_INV_BLEND_FACTOR;
             }
-    // OPTIONS13 is required for ALPHA_FACTOR. Dual-source can emulate it only
-    // after compacting one guest RTV and its shader output to native slot zero.
+    const bool multi_target_alpha_emulation =
+        constant_alpha_emulation && request.color_slots.size() > 1;
+    std::vector<D3D12_RENDER_TARGET_BLEND_DESC> alpha_output_blends;
+    std::vector<bool> alpha_output_uses_secondary;
+    std::vector<BlendOutputRemapPolicy::ActiveTarget> alpha_active_targets;
+    std::vector<BlendOutputRemapPolicy::Plan> alpha_output_remaps;
+    std::vector<std::shared_ptr<const ShaderBinary>> alpha_output_variants;
+    std::array<bool, 8> zero_write_slots{};
+    const auto aliases_depth_stencil = [&](VAddr address, u64 size) {
+        if (!request.depth_image)
+            return false;
+        const auto& depth_info = *request.depth_image;
+        return resources.Aliases(address, size, depth_info.guest_address, depth_info.guest_size) ||
+               resources.Aliases(address, size, depth_info.stencil_addr, depth_info.stencil_size) ||
+               resources.Aliases(address, size, request.depth_read_address,
+                                 depth_info.guest_size) ||
+               resources.Aliases(address, size, request.stencil_read_address,
+                                 depth_info.stencil_size);
+    };
     if (constant_alpha_emulation) {
-        if (request.color_slots.size() != 1 || request.fragment.code.empty())
+        if (request.color_slots.empty() || request.colors.size() != request.color_slots.size() ||
+            request.fragment.code.empty())
             throw std::runtime_error(
-                "Constant-alpha fallback requires exactly one color target and a fragment shader");
-        auto target = blend.RenderTarget[blend_state_slot(alpha_guest_slot)];
+                "Constant-alpha fallback requires color targets and a fragment shader");
+        const bool has_stream_output = std::ranges::any_of(
+            request.strmout, [](const auto& slot) { return slot.address || slot.size; });
+        const bool depth_stencil_replay_safe = BlendOutputRemapPolicy::CanReplayWithDepthStencil(
+            request.depth_image.has_value(), request.depth.DepthEnable != FALSE,
+            request.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO,
+            request.depth.StencilEnable != FALSE, request.depth.StencilWriteMask != 0,
+            request.clear_depth, request.clear_stencil);
+        const bool sample_state_replay_safe = BlendOutputRemapPolicy::CanReplayWithSampleState(
+            request.samples, request.alpha_to_coverage, request.sample_shading,
+            request.sample_iterations);
+        constexpr UINT replay_dsv_flag_mask = static_cast<UINT>(D3D12_DSV_FLAG_READ_ONLY_DEPTH) |
+                                              static_cast<UINT>(D3D12_DSV_FLAG_READ_ONLY_STENCIL);
+        const bool unsupported_dsv_flags =
+            (static_cast<UINT>(request.dsv_flags) & ~replay_dsv_flag_mask) != 0;
+        if (multi_target_alpha_emulation &&
+            (!sample_state_replay_safe || !depth_stencil_replay_safe ||
+             (request.depth_image && !native_depth_stencil_path) || request.depth_bounds ||
+             request.depth_gated || unsupported_dsv_flags || request.geometry || request.hull ||
+             request.domain || request.indirect || request.expansion ||
+             !request.converted_indices.empty() ||
+             request.index_swap != AmdGpu::IndexSwapMode::None || request.rectangles ||
+             request.quad_expansion || request.quad_strip || request.rectangle_points ||
+             request.point_fill || request.line_expand || !request.faces.empty() ||
+             request.flat_last || request.viewport_transform || request.viewport_index_enabled ||
+             request.viewport_count != 1 || !request.flat_vertices.empty() ||
+             !request.face_masks.empty() || has_stream_output || programmable_strip_cut ||
+             request.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH))
+            throw std::runtime_error(
+                "Multi-target constant-alpha replay requires a direct draw with a supported "
+                "uniform sample count, no depth/stencil writes or clears, and no sample-frequency, "
+                "geometry, stream-output or expansion state");
+
         const auto secondary = [](D3D12_BLEND factor) {
             return factor == D3D12_BLEND_SRC1_COLOR || factor == D3D12_BLEND_INV_SRC1_COLOR ||
                    factor == D3D12_BLEND_SRC1_ALPHA || factor == D3D12_BLEND_INV_SRC1_ALPHA;
         };
-        if (secondary(target.SrcBlend) || secondary(target.DestBlend) ||
-            secondary(target.SrcBlendAlpha) || secondary(target.DestBlendAlpha))
-            throw std::runtime_error(
-                "Constant-alpha fallback conflicts with guest dual-source blend factors");
-        if (!BlendOutputRemapPolicy::SupportsDualSourceBlendOperations(
-                static_cast<u32>(target.BlendOp), static_cast<u32>(target.BlendOpAlpha),
-                static_cast<u32>(D3D12_BLEND_OP_ADD), static_cast<u32>(D3D12_BLEND_OP_SUBTRACT),
-                static_cast<u32>(D3D12_BLEND_OP_REV_SUBTRACT)))
-            throw std::runtime_error(
-                "D3D12 dual-source fallback supports only ADD/SUBTRACT/REV_SUBTRACT blend ops");
-        for (auto* factor : {&target.SrcBlend, &target.DestBlend}) {
-            if (*factor == D3D12_BLEND_ALPHA_FACTOR)
-                *factor = D3D12_BLEND_SRC1_COLOR;
-            else if (*factor == D3D12_BLEND_INV_ALPHA_FACTOR)
-                *factor = D3D12_BLEND_INV_SRC1_COLOR;
+        std::array<bool, 8> seen_slots{};
+        for (u32 bound = 0; bound < request.color_slots.size(); ++bound) {
+            const u32 slot = request.color_slots[bound];
+            if (slot >= seen_slots.size() || seen_slots[slot])
+                throw std::runtime_error(
+                    "Constant-alpha fallback requires unique guest render-target slots");
+            seen_slots[slot] = true;
+            if (multi_target_alpha_emulation &&
+                aliases_depth_stencil(request.colors[bound].guest_address,
+                                      request.colors[bound].guest_size))
+                throw std::runtime_error(
+                    "Multi-target constant-alpha replay requires color attachments disjoint from "
+                    "depth/stencil resources");
+            if (multi_target_alpha_emulation)
+                for (u32 previous = 0; previous < bound; ++previous)
+                    if (resources.Aliases(request.colors[previous].guest_address,
+                                          request.colors[previous].guest_size,
+                                          request.colors[bound].guest_address,
+                                          request.colors[bound].guest_size))
+                        throw std::runtime_error("Multi-target constant-alpha replay requires "
+                                                 "disjoint color attachments");
+
+            const auto blend_slot = blend_state_slot(slot);
+            auto target = blend.RenderTarget[blend_slot];
+            if (target.RenderTargetWriteMask > static_cast<UINT8>(D3D12_COLOR_WRITE_ENABLE_ALL))
+                throw std::runtime_error(
+                    "Constant-alpha fallback requires a valid color write mask");
+            zero_write_slots[slot] = target.RenderTargetWriteMask == 0;
+            if (zero_write_slots[slot])
+                continue;
+            if (multi_target_alpha_emulation && target.LogicOpEnable)
+                throw std::runtime_error("Multi-target constant-alpha replay requires active "
+                                         "targets without logic operations");
+            if (target.BlendEnable &&
+                (secondary(target.SrcBlend) || secondary(target.DestBlend) ||
+                 secondary(target.SrcBlendAlpha) || secondary(target.DestBlendAlpha)))
+                throw std::runtime_error(
+                    "Constant-alpha fallback conflicts with guest dual-source blend factors");
+            if (target.BlendEnable &&
+                !BlendOutputRemapPolicy::SupportsDualSourceBlendOperations(
+                    static_cast<u32>(target.BlendOp), static_cast<u32>(target.BlendOpAlpha),
+                    static_cast<u32>(D3D12_BLEND_OP_ADD), static_cast<u32>(D3D12_BLEND_OP_SUBTRACT),
+                    static_cast<u32>(D3D12_BLEND_OP_REV_SUBTRACT)))
+                throw std::runtime_error(
+                    "D3D12 dual-source fallback supports only ADD/SUBTRACT/REV_SUBTRACT blend ops");
+
+            const auto format = ConvertImageFormat(request.colors[bound].pixel_format);
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support{format};
+            const HRESULT format_query = device.Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &format_support, sizeof(format_support));
+            const bool blendable = (format_support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0;
+            const bool direct_integer_format =
+                request.colors[bound].pixel_format == vk::Format::eR32G32B32A32Uint ||
+                request.colors[bound].pixel_format == vk::Format::eR32G32B32A32Sint;
+            if (FAILED(format_query) ||
+                (format_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0 ||
+                (target.BlendEnable && !blendable))
+                throw std::runtime_error("Constant-alpha fallback requires RTV support and "
+                                         "blendability for blended targets");
+            alpha_active_targets.push_back(
+                {slot, static_cast<u32>(format), static_cast<u8>(target.RenderTargetWriteMask),
+                 blendable, target.BlendEnable != FALSE, direct_integer_format});
+
+            bool uses_secondary{};
+            if (target.BlendEnable) {
+                for (auto* factor : {&target.SrcBlend, &target.DestBlend, &target.SrcBlendAlpha,
+                                     &target.DestBlendAlpha}) {
+                    if (*factor == D3D12_BLEND_ALPHA_FACTOR) {
+                        *factor = D3D12_BLEND_SRC1_COLOR;
+                        uses_secondary = true;
+                    } else if (*factor == D3D12_BLEND_INV_ALPHA_FACTOR) {
+                        *factor = D3D12_BLEND_INV_SRC1_COLOR;
+                        uses_secondary = true;
+                    }
+                }
+            } else {
+                target.SrcBlend = target.SrcBlendAlpha = D3D12_BLEND_ONE;
+                target.DestBlend = target.DestBlendAlpha = D3D12_BLEND_ZERO;
+                target.BlendOp = target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            }
+            alpha_output_blends.push_back(target);
+            alpha_output_uses_secondary.push_back(uses_secondary);
         }
-        blend.RenderTarget[0] = target;
+        if (alpha_active_targets.empty())
+            throw std::runtime_error("Constant-alpha fallback has no writable color targets");
+        blend.RenderTarget[0] = alpha_output_blends.front();
         blend.IndependentBlendEnable = FALSE;
     }
-    std::optional<BlendOutputRemapPolicy::Plan> alpha_output_remap;
     if (!request.fragment.code.empty()) {
         fragment.emplace(compile_stage(std::move(translated_fragment), end_bindings, false,
                                        request.samples > 1, sample_iterations > 1, false, false));
-        if (std::any_of(logic_formats.begin(), logic_formats.end(),
+        if (std::any_of(packed_output_formats.begin(), packed_output_formats.end(),
                         [](auto format) { return format != DXGI_FORMAT_UNKNOWN; }))
             fragment->binary =
-                shaders.CompileLogicOp(*fragment->binary, logic_formats, logic_masks);
+                shaders.CompilePackedColorOutput(*fragment->binary, packed_output_formats,
+                                                 packed_output_masks, packed_output_packed_formats);
         if (constant_alpha_emulation) {
-            const auto stage_outputs = shaders.StageOutputs(*fragment->binary);
+            const auto base_fragment = fragment->binary;
+            const auto stage_outputs = shaders.StageOutputs(*base_fragment);
             std::vector<BlendOutputRemapPolicy::ShaderOutput> color_outputs;
-            for (const auto& output : stage_outputs)
-                if (output.semantic == "SV_Target")
-                    color_outputs.push_back({output.index, output.component_mask, output.integer});
-            const auto guest_slot = request.color_slots[0];
-            const auto guest_format = ConvertFormat(request.colors[0].pixel_format);
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support{guest_format};
-            const HRESULT format_query = device.Device()->CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT, &format_support, sizeof(format_support));
-            if (FAILED(format_query) ||
-                (format_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0 ||
-                (format_support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) == 0)
+            for (const auto& output : stage_outputs) {
+                if (output.semantic != "SV_Target" ||
+                    (output.index < zero_write_slots.size() && zero_write_slots[output.index]))
+                    continue;
+                color_outputs.push_back(
+                    {output.index, output.component_mask, output.integer, output.signed_integer});
+            }
+            if (color_outputs.size() != alpha_active_targets.size())
                 throw std::runtime_error(
-                    "Constant-alpha fallback requires a blendable guest RTV format");
-            const std::array targets{BlendOutputRemapPolicy::ActiveTarget{
-                guest_slot, static_cast<u32>(guest_format),
-                static_cast<u8>(blend.RenderTarget[0].RenderTargetWriteMask), true}};
-            const auto plan = BlendOutputRemapPolicy::TryPlanSingleTargetToSlotZero(
-                targets, color_outputs, false);
-            if (!plan.supported)
-                throw std::runtime_error("Constant-alpha fallback requires one matching, fully "
-                                         "reflected float4 guest output");
-            if (static_cast<u32>(guest_format) != plan.format ||
-                blend.RenderTarget[0].RenderTargetWriteMask != plan.write_mask)
-                throw std::runtime_error("Constant-alpha remap changed guest format or write mask");
-            const auto primary_output =
-                std::ranges::find_if(stage_outputs, [&](const auto& output) {
-                    return output.semantic == "SV_Target" && output.index == plan.guest_slot;
-                });
-            if (primary_output == stage_outputs.end())
-                throw std::runtime_error("Constant-alpha fallback lost guest output metadata");
-            alpha_output_remap = plan;
-            fragment->binary = shaders.CompileConstantAlphaBlend(
-                *fragment->binary, request.blend_factor[3], *primary_output);
+                    "Constant-alpha fallback cannot remap additional or ambiguous fragment color "
+                    "outputs");
+            if (alpha_active_targets.size() == 1) {
+                const auto plan = BlendOutputRemapPolicy::TryPlanSingleTargetToSlotZero(
+                    alpha_active_targets, color_outputs, false);
+                if (!plan.supported)
+                    throw std::runtime_error("Constant-alpha fallback requires one matching, "
+                                             "fully reflected float4 guest output");
+                alpha_output_remaps.push_back(plan);
+            } else {
+                const auto plan = BlendOutputRemapPolicy::TryPlanMultipleTargetsToSlotZero(
+                    alpha_active_targets, color_outputs, false,
+                    static_cast<u32>(DXGI_FORMAT_R32G32B32A32_UINT),
+                    static_cast<u32>(DXGI_FORMAT_R32G32B32A32_SINT));
+                if (!plan.supported || plan.count != alpha_active_targets.size())
+                    throw std::runtime_error(
+                        "Multi-target constant-alpha fallback requires matching full float4 "
+                        "outputs "
+                        "or unblended type-matched int4 outputs for every active target");
+                alpha_output_remaps.assign(plan.passes.begin(), plan.passes.begin() + plan.count);
+            }
+            for (u32 pass = 0; pass < alpha_output_remaps.size(); ++pass) {
+                const auto& remap = alpha_output_remaps[pass];
+                if (remap.format != alpha_active_targets[pass].format ||
+                    remap.write_mask != alpha_active_targets[pass].write_mask)
+                    throw std::runtime_error(
+                        "Constant-alpha remap changed guest format or write mask");
+                const auto primary_output =
+                    std::ranges::find_if(stage_outputs, [&](const auto& output) {
+                        return output.semantic == "SV_Target" && output.index == remap.guest_slot;
+                    });
+                if (primary_output == stage_outputs.end())
+                    throw std::runtime_error("Constant-alpha fallback lost guest output metadata");
+                std::optional<float> secondary_alpha;
+                if (alpha_output_uses_secondary[pass])
+                    secondary_alpha = request.blend_factor[3];
+                alpha_output_variants.push_back(shaders.CompileBlendOutputRemap(
+                    *base_fragment, *primary_output, secondary_alpha));
+            }
+            fragment->binary = alpha_output_variants.front();
         }
         stages.push_back(&*fragment);
     } else if (std::ranges::any_of(request.color_slots, [&](u32 slot) {
-                   return request.blend
-                              .RenderTarget[request.blend.IndependentBlendEnable ? slot : 0]
-                              .RenderTargetWriteMask != 0;
+                   const u32 blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+                       request.blend.IndependentBlendEnable != FALSE, slot);
+                   return request.blend.RenderTarget[blend_slot].RenderTargetWriteMask != 0;
                }))
         throw std::runtime_error("D3D12 color rendering requires a fragment shader");
+    if (multi_target_alpha_emulation) {
+        for (const auto* stage : stages) {
+            const auto& info = stage->info;
+            const bool writes_guest_memory =
+                info.uses_dma || info.has_storage_images || info.uses_buffer_atomic_float_min_max ||
+                info.uses_image_atomic_float_min_max ||
+                std::ranges::any_of(info.buffers,
+                                    [](const auto& buffer) { return buffer.is_written; }) ||
+                std::ranges::any_of(info.images, [](const auto& image) {
+                    return image.is_written || image.is_atomic;
+                });
+            const bool invocation_sensitive =
+                info.uses_shader_clock || info.uses_lane_id || info.uses_group_quad ||
+                info.uses_group_shuffle || info.uses_group_ballot ||
+                info.loads.GetAny(Shader::IR::Attribute::SubgroupLtMask) ||
+                info.loads.Get(Shader::IR::Attribute::IsHelperInvocation);
+            const bool coverage_outputs = info.has_discard ||
+                                          info.stores.Get(Shader::IR::Attribute::Depth) ||
+                                          info.stores.Get(Shader::IR::Attribute::SampleMask) ||
+                                          info.stores.Get(Shader::IR::Attribute::StencilRef);
+            const bool sample_semantics =
+                info.loads.Get(Shader::IR::Attribute::SampleIndex) ||
+                info.loads.GetAny(Shader::IR::Attribute::BaryCoordNoPerspSample) ||
+                info.loads.GetAny(Shader::IR::Attribute::BaryCoordSmoothSample) ||
+                info.loads.Get(Shader::IR::Attribute::PackedAncillary);
+            const bool attachment_selection =
+                info.stores.Get(Shader::IR::Attribute::RenderTargetIndex) ||
+                info.stores.Get(Shader::IR::Attribute::ViewportIndex);
+            if (writes_guest_memory || invocation_sensitive || coverage_outputs ||
+                sample_semantics || attachment_selection)
+                throw std::runtime_error(
+                    "Multi-target constant-alpha replay cannot preserve shader side effects, "
+                    "coverage, sample or invocation-dependent behavior");
+        }
+    }
     if (stencil_replay && fragment) {
         const auto& info = fragment->info;
         bool depth_stencil_feedback = false;
@@ -1440,12 +2000,24 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     if (!vertex.info.has_inline_fetch_shader)
         Shader::Gcn::ParseFetchShader(vertex.info, fetch);
     std::vector<AmdGpu::Buffer> vertex_sharps;
-    auto access_ranges = bindings.AccessRanges(request.border_colors);
+    const auto binding_ranges = bindings.AccessRanges(request.border_colors);
+    auto access_ranges = binding_ranges;
     for (const auto& attribute : fetch.attributes) {
         const auto sharp = attribute.GetSharp(vertex.info);
         vertex_sharps.push_back(sharp);
         access_ranges.push_back(
             {sharp.base_address, u64(sharp.num_records) * std::max<u32>(1, sharp.stride)});
+    }
+    if (multi_target_alpha_emulation && request.depth_image) {
+        const bool binding_alias = std::ranges::any_of(access_ranges, [&](const auto& range) {
+            return aliases_depth_stencil(range.address, range.size);
+        });
+        const bool index_alias = (request.index_address || request.index_buffer_bound) &&
+                                 aliases_depth_stencil(index_range.address, index_range.size);
+        if (binding_alias || index_alias)
+            throw std::runtime_error(
+                "Multi-target constant-alpha replay rejects shader, vertex or index reads that "
+                "alias depth/stencil");
     }
     if (request.index_address || request.index_buffer_bound)
         access_ranges.push_back(index_range);
@@ -1461,16 +2033,27 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     if (!request.color_clear_buffers.empty() &&
         request.color_clear_buffers.size() != request.colors.size())
         throw std::runtime_error("D3D12 CMASK descriptors do not match color targets");
-    for (const auto& buffer : request.color_clear_buffers)
-        if (buffer.info.fast_clear && buffer.cmask_base_address)
-            access_ranges.push_back({buffer.CmaskAddress(), CmaskBytes(buffer)});
+    for (const auto& buffer : request.color_clear_buffers) {
+        if (!buffer.info.fast_clear || !buffer.cmask_base_address)
+            continue;
+        const auto address = buffer.CmaskAddress();
+        const auto size = CmaskBytes(buffer);
+        if (multi_target_alpha_emulation && aliases_depth_stencil(address, size))
+            throw std::runtime_error(
+                "Multi-target constant-alpha replay rejects CMASK metadata that aliases "
+                "depth/stencil");
+        access_ranges.push_back({address, size});
+    }
     std::vector<ResourceCache::Range> gpu_ranges;
     if (request.indirect) {
         const auto& indirect = *request.indirect;
-        if (!indirect.count || indirect.count > 4096)
+        if (!indirect.count)
             throw std::runtime_error("Invalid D3D12 GPU indirect draw count");
-        gpu_ranges.push_back({indirect.address, u64(indirect.count - 1) * indirect.stride +
-                                                    (indirect.indexed ? 20 : 16)});
+        const u64 argument_bytes =
+            u64(indirect.count - 1) * indirect.stride + (indirect.indexed ? 20 : 16);
+        if (argument_bytes > 16ULL * 1024 * 1024)
+            throw std::runtime_error("Invalid D3D12 GPU indirect draw count");
+        gpu_ranges.push_back({indirect.address, argument_bytes});
         gpu_ranges.push_back({indirect.count_address, indirect.count_address ? 4u : 0u});
     }
     if (index_expansion && !index_fetch.address &&
@@ -1516,8 +2099,32 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     for (const auto& buffer : request.color_clear_buffers)
         if (buffer.info.fast_clear && buffer.cmask_base_address)
             image_ranges.push_back({buffer.CmaskAddress(), CmaskBytes(buffer)});
+    const bool raw_image_overlap =
+        images.HasDirtyImages() && std::ranges::any_of(image_ranges, [&](const auto& range) {
+            return resources.HasPendingWrites(range.address, range.size);
+        });
     SynchronizeBuffers(image_ranges, true);
-    bindings.PrepareImages();
+    const auto can_migrate = [&](const ImageCache::Image& destination) {
+        // Don't switch backing underneath another attachment, shader view, or buffer
+        // used by this draw, even if it is read-only.
+        return !raw_image_overlap &&
+               HasExclusiveAttachmentRanges(resources, destination, image_ranges, cpu_ranges,
+                                            gpu_ranges);
+    };
+    bindings.PrepareImages([&](ImageCache::Image& source, ImageCache::Image& destination) {
+        return (!source.info.props.is_depth || source.msaa) && !destination.info.props.is_depth &&
+               can_migrate(destination) && MigrateResidentImage(source, destination);
+    });
+
+    const ImageCache::ImageMigration migrate_attachment = [&](ImageCache::Image& source,
+                                                              ImageCache::Image& destination) {
+        // Reinterpretation generates depth at the standard sample positions.
+        // Fall back to guest memory if the draw needs a programmable pattern.
+        const bool color_msaa_depth =
+            !source.info.props.is_depth && destination.info.props.is_depth && destination.msaa;
+        return (!color_msaa_depth || request.sample_positions.empty()) &&
+               can_migrate(destination) && MigrateResidentImage(source, destination);
+    };
 
     std::array<ImageCache::Image*, 8> colors{};
     std::array<DXGI_FORMAT, 8> color_view_formats{};
@@ -1528,42 +2135,128 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         const u32 slot = request.color_slots[bound];
         if (slot >= 8 || bound >= request.color_base_slice.size())
             throw std::runtime_error("Invalid D3D12 guest color slot mapping");
-        bindings.ValidateTargetRange(
-            info.guest_address, info.guest_size,
-            draw_enabled &&
-                request.blend.RenderTarget[request.blend.IndependentBlendEnable ? slot : 0]
-                        .RenderTargetWriteMask != 0,
-            true);
+        const auto blend_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+            request.blend.IndependentBlendEnable != FALSE, slot);
+        const auto& blend_target = request.blend.RenderTarget[blend_slot];
+        const bool depth_enabled =
+            bool(request.depth_image) || request.depth.DepthEnable || request.depth.StencilEnable;
+        if (draw_enabled && info.pixel_format == vk::Format::eA2B10G10R10SintPack32) {
+            const PackedImageCapabilities::A2SintRenderTargetUse usage{
+                .format_is_a2_sint = true,
+                .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                .samples = request.samples,
+                .blending_enabled = blend_target.BlendEnable != FALSE,
+                .logic_op_enabled = blend_target.LogicOpEnable != FALSE,
+                .logic_op_codec_available = true,
+                .depth_enabled = depth_enabled,
+                .alpha_to_coverage_enabled = request.alpha_to_coverage,
+            };
+            if (!PackedImageCapabilities::CanUseA2SintRenderTarget(usage))
+                throw std::runtime_error(
+                    "D3D12 A2B10G10R10 SINT draws require supported 2D output without "
+                    "blending, depth/stencil or alpha-to-coverage; logic-op remains single-sample "
+                    "and uses the packed A2 codec");
+        }
+        if (draw_enabled && info.pixel_format == vk::Format::eA2B10G10R10SnormPack32 &&
+            blend_target.LogicOpEnable) {
+            const PackedImageCapabilities::A2SnormLogicOpUse usage{
+                .format_is_a2_snorm = true,
+                .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                .samples = request.samples,
+                .render_target_enabled = true,
+                .logic_op_enabled = true,
+                .logic_op_codec_available = true,
+                .blending_enabled = blend_target.BlendEnable != FALSE,
+                .depth_enabled = depth_enabled,
+                .unordered_access = false,
+                .alpha_to_coverage_enabled = request.alpha_to_coverage,
+            };
+            if (!PackedImageCapabilities::CanUseA2SnormLogicOp(usage))
+                throw std::runtime_error(
+                    "D3D12 A2 SNORM logic-op requires a 2D RTV, codec support and a valid sample "
+                    "count; blending, depth/stencil, UAV and alpha-to-coverage are unsupported");
+        }
+        if (draw_enabled && packed_a2_snorm_outputs[slot]) {
+            const PackedImageCapabilities::A2SnormRenderTargetUse usage{
+                .format_is_a2_snorm = true,
+                .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                .samples = request.samples,
+                .render_target_enabled = true,
+                .codec_available = true,
+                .blending_enabled = blend_target.BlendEnable != FALSE,
+                .logic_op_enabled = blend_target.LogicOpEnable != FALSE,
+                .depth_enabled = depth_enabled,
+                .native_depth_stencil_path = native_depth_stencil_path,
+                .unordered_access = false,
+                .alpha_to_coverage_enabled = request.alpha_to_coverage,
+                .has_color_writes = packed_output_masks[slot] != 0,
+            };
+            if (!PackedImageCapabilities::CanUseA2SnormRenderTarget(usage))
+                throw std::runtime_error(
+                    "D3D12 A2 SNORM packed output requires a 2D color target with a supported "
+                    "sample count "
+                    "with a nonzero write mask and a compatible native DSV path, without "
+                    "blending, logic-op, depth-bounds/replay, UAV or alpha-to-coverage");
+        }
+        bindings.ValidateTargetRange(info.guest_address, info.guest_size,
+                                     draw_enabled && blend_target.RenderTargetWriteMask != 0, true);
         colors[slot] = &images.GetImage(
-            info, ConvertFormat(info.pixel_format), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            info, ConvertImageFormat(info.pixel_format), D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             request.color_base_slice[bound], 0, logic_formats[slot] != DXGI_FORMAT_UNKNOWN,
-            logic_masks[slot]);
-        color_view_formats[slot] = logic_formats[slot] != DXGI_FORMAT_UNKNOWN
-                                       ? DXGI_FORMAT_R32G32B32A32_UINT
-                                       : ConvertFormat(info.pixel_format);
+            packed_a2_snorm_outputs[slot] ? packed_output_masks[slot] : logic_masks[slot],
+            blend_target.BlendEnable != FALSE, depth_enabled, request.alpha_to_coverage,
+            packed_a2_snorm_outputs[slot], migrate_attachment);
+        color_view_formats[slot] =
+            logic_formats[slot] != DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_R32G32B32A32_UINT
+            : packed_a2_snorm_outputs[slot]            ? DXGI_FORMAT_R32G32B32A32_UINT
+                                                       : ConvertImageFormat(info.pixel_format);
         num_render_targets = std::max(num_render_targets, slot + 1);
         if (!jitter_address) {
             jitter_address = info.guest_address;
         }
     }
-    const u32 native_num_render_targets = alpha_output_remap ? 1 : num_render_targets;
+    if (multi_target_alpha_emulation)
+        for (const auto& remap : alpha_output_remaps)
+            if (color_view_formats[remap.guest_slot] != static_cast<DXGI_FORMAT>(remap.format))
+                throw std::runtime_error(
+                    "Multi-target constant-alpha replay requires an unchanged native RTV format");
+    const u32 native_num_render_targets = alpha_output_remaps.empty() ? num_render_targets : 1;
     ImageCache::Image* depth{};
-    const bool depth_written = (draw_enabled && request.depth.DepthEnable &&
-                                request.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL) ||
-                               request.clear_depth;
-    const bool stencil_written =
-        (draw_enabled && request.depth.StencilEnable && request.depth.StencilWriteMask != 0) ||
-        request.clear_stencil;
+    const bool depth_draw_written = draw_enabled && request.depth.DepthEnable &&
+                                    request.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+    const bool depth_written = depth_draw_written || request.clear_depth;
+    const auto keeps_stencil = [](const D3D12_DEPTH_STENCILOP_DESC& face) {
+        return face.StencilFailOp == D3D12_STENCIL_OP_KEEP &&
+               face.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP &&
+               face.StencilPassOp == D3D12_STENCIL_OP_KEEP;
+    };
+    const bool valid_keep_only = request.faces.empty() && keeps_stencil(request.depth.FrontFace) &&
+                                 keeps_stencil(request.depth.BackFace);
+    const bool stencil_draw_written = draw_enabled && request.depth.StencilEnable &&
+                                      request.depth.StencilWriteMask != 0 && !valid_keep_only;
+    const bool stencil_written = stencil_draw_written || request.clear_stencil;
+    const bool depth_feedback_sample_pattern =
+        request.samples == 1 || request.sample_positions.empty();
+    const bool allow_depth_feedback =
+        draw_enabled && request.depth_image && depth_feedback_sample_pattern &&
+        !request.clear_depth &&
+        (!depth_draw_written || !(request.dsv_flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH)) &&
+        !stencil_replay && request.faces.empty() &&
+        (!stencil_draw_written || !(request.dsv_flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL)) &&
+        (!request.depth_read_address ||
+         request.depth_read_address == request.depth_image->guest_address);
     if (request.depth_image) {
         if (request.depth_image->num_samples != request.samples)
             throw std::runtime_error("Guest raster and depth sample counts do not match");
         if (request.depth_image->guest_address) {
             bindings.ValidateTargetRange(request.depth_image->guest_address,
-                                         request.depth_image->guest_size, depth_written);
+                                         request.depth_image->guest_size, depth_written,
+                                         allow_depth_feedback);
         }
         if (request.depth_read_address) {
             bindings.ValidateTargetRange(request.depth_read_address,
-                                         request.depth_image->guest_size, depth_written);
+                                         request.depth_image->guest_size, depth_written,
+                                         allow_depth_feedback);
         }
         if (request.depth_image->stencil_addr) {
             bindings.ValidateTargetRange(request.depth_image->stencil_addr,
@@ -1573,14 +2266,23 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             bindings.ValidateTargetRange(request.stencil_read_address,
                                          request.depth_image->stencil_size, stencil_written);
         }
-        depth =
-            &images.GetImage(*request.depth_image, ConvertFormat(request.depth_image->pixel_format),
-                             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, request.depth_base_layer);
+        depth = &images.GetImage(*request.depth_image,
+                                 ConvertImageFormat(request.depth_image->pixel_format),
+                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, request.depth_base_layer,
+                                 0, false, 15, false, false, false, false, migrate_attachment);
+        if (multi_target_alpha_emulation && request.depth.DepthEnable && !depth->has_depth)
+            throw std::runtime_error(
+                "Multi-target constant-alpha replay requires a depth plane for depth testing");
         if ((request.depth.StencilEnable || request.clear_stencil) && !depth->has_stencil)
             throw std::runtime_error("D3D12 stencil operation requires stencil plane");
         if (request.clear_depth && !depth->has_depth)
             throw std::runtime_error("D3D12 depth clear requires depth plane");
     }
+    const auto render_area = GetRenderArea(colors, depth);
+    auto scissors = ClipScissors(request.scissors, request.viewport_count, render_area);
+    if (request.rasterizer_discard)
+        for (auto& scissor : scissors)
+            scissor = RasterizerDiscardPolicy::EmptyScissor(scissor);
     const bool single_layer_stencil_attachment =
         depth && ManualStencil::SupportsSingleLayerAttachment(
                      depth->has_stencil, depth->native_layers, depth->info.resources.levels);
@@ -1617,8 +2319,9 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 }))
                 throw GpuDrawFallback{};
         gpu_commands.Initialize(device, shaders);
-        gpu_commands.Prepare(request.indirect ? request.indirect->count : 0,
-                             index_expansion ? index_expansion->output_count : 0);
+        gpu_commands.Prepare(
+            request.indirect ? IndirectBatchPolicy::At(request.indirect->count, 0).count : 0,
+            index_expansion ? index_expansion->output_count : 0);
     }
     u64 input_bytes{};
     const auto upload_contents = [&](std::span<const u8> contents) -> ID3D12Resource* {
@@ -1829,7 +2532,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     std::vector<D3D12_ROOT_PARAMETER> parameters(2);
     parameters[0].ParameterType = parameters[1].ParameterType =
         D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants = {0, 0, 20};
+    parameters[0].Constants = {0, 0, sizeof(Shader::PushData) / sizeof(u32)};
     parameters[1].Constants = {1, 0, 4};
     if (request.samples > 1) {
         D3D12_ROOT_PARAMETER masks{};
@@ -1904,10 +2607,14 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     winrt::check_hresult(
         D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors));
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-    desc.VS = {vertex.binary->dxil.data(), vertex.binary->dxil.size()};
+    const auto& raster_vertex =
+        !domain && raster_routing.producer ? raster_routing.producer : vertex.binary;
+    desc.VS = {raster_vertex->dxil.data(), raster_vertex->dxil.size()};
     if (hull) {
+        const auto& raster_domain =
+            raster_routing.producer ? raster_routing.producer : domain->binary;
         desc.HS = {hull->binary->dxil.data(), hull->binary->dxil.size()};
-        desc.DS = {domain->binary->dxil.data(), domain->binary->dxil.size()};
+        desc.DS = {raster_domain->dxil.data(), raster_domain->dxil.size()};
     }
     if (geometry)
         desc.GS = {geometry->binary->dxil.data(), geometry->binary->dxil.size()};
@@ -1915,8 +2622,12 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         desc.GS = {rectangle->dxil.data(), rectangle->dxil.size()};
     else if (point_fill)
         desc.GS = {point_fill->dxil.data(), point_fill->dxil.size()};
+    else if (point_expand)
+        desc.GS = {point_expand->dxil.data(), point_expand->dxil.size()};
     else if (line_expand)
         desc.GS = {line_expand->dxil.data(), line_expand->dxil.size()};
+    else if (raster_routing.geometry)
+        desc.GS = {raster_routing.geometry->dxil.data(), raster_routing.geometry->dxil.size()};
     if (fragment)
         desc.PS = {fragment->binary->dxil.data(), fragment->binary->dxil.size()};
     else if (request.samples > 1)
@@ -1924,16 +2635,23 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     desc.BlendState = blend;
     const auto logic_target = std::ranges::find_if(request.colors, [&](const auto& info) {
         const auto bound = &info - request.colors.data();
-        return request.blend.RenderTarget[request.color_slots[bound]].LogicOpEnable != FALSE;
+        const u32 slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+            request.blend.IndependentBlendEnable != FALSE, request.color_slots[bound]);
+        return request.blend.RenderTarget[slot].LogicOpEnable != FALSE;
     });
     if (logic_target != request.colors.end()) {
         const auto bound = std::distance(request.colors.begin(), logic_target);
-        const auto state = request.blend.RenderTarget[request.color_slots[bound]];
-        for (const auto slot : request.color_slots)
+        const u32 state_slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+            request.blend.IndependentBlendEnable != FALSE, request.color_slots[bound]);
+        const auto state = request.blend.RenderTarget[state_slot];
+        for (const auto guest_slot : request.color_slots) {
+            const u32 slot = PackedImageCapabilities::EffectiveColorTargetSlot(
+                request.blend.IndependentBlendEnable != FALSE, guest_slot);
             if (!request.blend.RenderTarget[slot].LogicOpEnable ||
                 request.blend.RenderTarget[slot].LogicOp != state.LogicOp)
                 throw std::runtime_error(
                     "Guest logic operation must be shared by all color targets");
+        }
         desc.BlendState.IndependentBlendEnable = FALSE;
         for (auto& target : desc.BlendState.RenderTarget) {
             target = state;
@@ -1941,9 +2659,53 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         }
     }
+    if (std::ranges::any_of(packed_a2_snorm_outputs, [](bool packed) { return packed; })) {
+        const auto native_masks = PackedImageCapabilities::A2SnormMrtWriteMasks(
+            a2_snorm_mrt_active_slots, a2_snorm_mrt_packed_slots, a2_snorm_mrt_guest_masks);
+        desc.BlendState = {};
+        desc.BlendState.IndependentBlendEnable = TRUE;
+        for (u32 slot = 0; slot < 8; ++slot) {
+            auto& target = desc.BlendState.RenderTarget[slot];
+            target.BlendEnable = FALSE;
+            target.LogicOpEnable = FALSE;
+            target.SrcBlend = target.SrcBlendAlpha = D3D12_BLEND_ONE;
+            target.DestBlend = target.DestBlendAlpha = D3D12_BLEND_ZERO;
+            target.BlendOp = target.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            target.LogicOp = D3D12_LOGIC_OP_NOOP;
+            target.RenderTargetWriteMask = native_masks[slot];
+        }
+    }
+    const auto apply_padded_color_masks = [&](D3D12_BLEND_DESC& state) {
+        for (u32 bound = 0; bound < request.colors.size(); ++bound) {
+            const u32 guest_slot = request.color_slots[bound];
+            const u32 channels = PaddedColorChannels(request.colors[bound].pixel_format);
+            if (!channels || logic_formats[guest_slot] != DXGI_FORMAT_UNKNOWN)
+                continue;
+            const u32 slot = alpha_output_remaps.empty() ? guest_slot : 0;
+            if (!state.IndependentBlendEnable && native_num_render_targets > 1) {
+                const auto shared = state.RenderTarget[0];
+                std::fill(std::begin(state.RenderTarget), std::end(state.RenderTarget), shared);
+                state.IndependentBlendEnable = TRUE;
+            }
+            state.RenderTarget[state.IndependentBlendEnable ? slot : 0].RenderTargetWriteMask &=
+                static_cast<u8>((1u << channels) - 1);
+        }
+    };
+    if (logic_target == request.colors.end())
+        apply_padded_color_masks(desc.BlendState);
     desc.BlendState.AlphaToCoverageEnable = request.alpha_to_coverage;
     desc.RasterizerState = request.rasterizer;
+    if (point_expand || (line_expand && request.line_primitive))
+        desc.RasterizerState = NonPolygonRasterizer(desc.RasterizerState);
     desc.DepthStencilState = request.depth;
+    if (valid_keep_only || !desc.DepthStencilState.StencilEnable)
+        desc.DepthStencilState.StencilWriteMask = 0;
+    if (!desc.DepthStencilState.DepthEnable)
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    if (multi_target_alpha_emulation) {
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        desc.DepthStencilState.StencilWriteMask = 0;
+    }
     desc.SampleMask = UINT_MAX;
     desc.SampleDesc.Count = request.samples;
     desc.RasterizerState.MultisampleEnable = request.samples > 1;
@@ -1953,14 +2715,15 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         programmable_strip_cut ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF : request.strip_cut;
     desc.NumRenderTargets = native_num_render_targets;
     for (u32 i = 0; i < native_num_render_targets; ++i) {
-        const u32 guest_slot = alpha_output_remap ? alpha_output_remap->guest_slot : i;
-        desc.RTVFormats[i] = alpha_output_remap
-                                 ? static_cast<DXGI_FORMAT>(alpha_output_remap->format)
-                                 : color_view_formats[guest_slot];
+        const u32 guest_slot =
+            alpha_output_remaps.empty() ? i : alpha_output_remaps.front().guest_slot;
+        desc.RTVFormats[i] = alpha_output_remaps.empty()
+                                 ? color_view_formats[guest_slot]
+                                 : static_cast<DXGI_FORMAT>(alpha_output_remaps.front().format);
     }
-    desc.DSVFormat =
-        depth ? (depth->has_stencil ? depth->dsv_format : ConvertFormat(depth->info.pixel_format))
-              : DXGI_FORMAT_UNKNOWN;
+    desc.DSVFormat = depth ? (depth->has_stencil ? depth->dsv_format
+                                                 : ConvertImageFormat(depth->info.pixel_format))
+                           : DXGI_FORMAT_UNKNOWN;
     std::vector<ShaderCache::StageOutput> capture_outputs;
     std::vector<D3D12_SO_DECLARATION_ENTRY> capture_declarations;
     u32 capture_stride{}, capture_batches{1}, capture_records{1}, capture_primitive_vertices{};
@@ -1986,11 +2749,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                             static_cast<BYTE>(output.components), 0});
             capture_stride += output.components * 4;
         }
-        auto replay_interface = capture_interface;
-        const std::string primitive_semantic = "SV_PrimitiveID";
-        if (const auto offset = replay_interface.find(primitive_semantic);
-            offset != std::string::npos)
-            replay_interface.replace(offset, primitive_semantic.size(), "TEXCOORD32");
+        auto replay_interface = shaders.GeometryReplayInterface(*last_stage);
         std::string replay =
             replay_interface + "ByteAddressBuffer Captured : register(t0,space100);\n";
         if (!request.faces.empty())
@@ -2031,6 +2790,13 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                           "flat_id=candidate; } }\n";
             }
         }
+        const bool reverse_depth_replay =
+            request.viewport_transform &&
+            std::ranges::any_of(request.viewport_flags, [](u32 flags) {
+                return (flags & RasterizerLogic::InvertViewportDepth) != 0;
+            });
+        const auto leading_vertex = "(id / " + std::to_string(replay_vertices) + " * " +
+                                    std::to_string(replay_vertices) + ")";
         u32 offset{};
         for (u32 i = 0; i < capture_outputs.size(); ++i) {
             const auto& output = capture_outputs[i];
@@ -2041,10 +2807,15 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                     [&](const auto& input) {
                                         return input.is_flat && input.param_index == output.index;
                                     });
+            const bool raster_index =
+                reverse_depth_replay && (output.semantic == "SV_ViewportArrayIndex" ||
+                                         output.semantic == "SV_RenderTargetArrayIndex");
+            const auto& captured_vertex =
+                raster_index ? leading_vertex : std::string(flat ? "flat_id" : "id");
             const auto load = std::string("Captured.Load") +
                               (output.components > 1 ? std::to_string(output.components) : "") +
-                              "(" + std::string(flat ? "flat_id" : "id") + " * " +
-                              std::to_string(capture_stride) + " + " + std::to_string(offset) + ")";
+                              "(" + captured_vertex + " * " + std::to_string(capture_stride) +
+                              " + " + std::to_string(offset) + ")";
             replay += "value.p" + std::to_string(i) + " = " +
                       (output.integer ? output.signed_integer ? "asint(" : "(" : "asfloat(") +
                       load + ");\n";
@@ -2071,11 +2842,17 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                       ".xy = float2(window.x/8192.0-1.0,1.0-window.y/8192.0); } else { "
                       "if((flags&1)!=0) " +
                       position + ".x = -" + position + ".x; if((flags&2)!=0) " + position +
-                      ".y = -" + position + ".y; } }\n";
+                      ".y = -" + position + ".y; } ";
+            if (reverse_depth_replay)
+                replay += "if((flags&" + std::to_string(RasterizerLogic::InvertViewportDepth) +
+                          ")!=0) " + position + ".z = " + position + ".w - " + position + ".z; ";
+            replay += "}\n";
         }
         replay += "return value; }\n";
         capture_vertex = shaders.CompileHelperHlsl(replay, Shader::SwStage::Vertex);
-        capture_expansion = point_fill ? point_fill : line_expand;
+        capture_expansion = point_fill ? point_fill : point_expand ? point_expand : line_expand;
+        if (!capture_expansion && replay_interface != capture_interface)
+            capture_expansion = shaders.CompileGeometryReplay(*last_stage, output_primitive);
         const auto primitive = output_primitive;
         const u32 vertices_per_primitive =
             primitive == AmdGpu::GsOutputPrimitiveType::TriangleStrip ? 3
@@ -2155,7 +2932,10 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
         for (const auto& face : request.faces) {
             auto face_desc = desc;
+            auto face_fragment = fragment ? fragment->binary : nullptr;
             face_desc.RasterizerState = face.rasterizer;
+            if (request.line_primitive && face.line_expand)
+                face_desc.RasterizerState = NonPolygonRasterizer(face_desc.RasterizerState);
             face_desc.DepthStencilState = face.depth;
             if (face.stencil) {
                 for (auto* state : {&face_desc.DepthStencilState.FrontFace,
@@ -2167,10 +2947,13 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 for (u32 target = 0; target < 8; ++target)
                     face_desc.BlendState.RenderTarget[target].RenderTargetWriteMask =
                         (*face.color_masks)[target];
+            if (face.color_masks && logic_target == request.colors.end())
+                apply_padded_color_masks(face_desc.BlendState);
             if (face.color_masks && logic_target != request.colors.end()) {
                 std::array<LogicOpPolicy::PackedMaskTarget, 8> targets{};
                 for (const auto slot : request.color_slots) {
-                    const auto format = GetLogicOpFormat(logic_formats[slot]);
+                    const auto format =
+                        GetLogicOpFormat(logic_formats[slot], logic_packed_formats[slot]);
                     u8 components{};
                     for (u32 component = 0; component < 4; ++component)
                         if (format.bits[component])
@@ -2189,13 +2972,13 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 fragment->info.loads.Get(Shader::IR::Attribute::IsFrontFace)) {
                 auto shader = shaders.CompileFaceFragment(*fragment->binary, face.keep_front);
                 face_desc.PS = {shader->dxil.data(), shader->dxil.size()};
-                face_fragments.push_back(std::move(shader));
+                face_fragment = std::move(shader);
             }
             std::shared_ptr<const ShaderBinary> helper;
             if (face.point_fill)
                 helper = shaders.CompilePointFill(expansion_source, face.keep_front,
                                                   face.rasterizer.FrontCounterClockwise != 0, true,
-                                                  &request.fragment_runtime.hw.fs, true);
+                                                  &request.fragment_runtime.hw.fs, true, true);
             else if (face.line_expand)
                 helper = shaders.CompileLineExpand(
                     expansion_source, request.fragment_runtime.hw.fs, face.keep_front,
@@ -2203,27 +2986,25 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, false, request.line_width,
                     request.line_pattern, request.line_pattern_repeat, request.line_pattern_msb,
                     request.line_pattern_scale, request.line_viewport_dims, true, true, true,
-                    line_linear, line_flat, face.rasterizer.DepthClipEnable != 0);
+                    line_linear, line_flat, face.rasterizer.DepthClipEnable != 0, true);
             if (!helper && replay_interface != capture_interface) {
-                std::string identity = capture_interface + "\n[maxvertexcount(" +
-                                       std::to_string(replay_vertices) + ")] void main(" +
-                                       replay_input + " SPIRV_Cross_Output input[" +
-                                       std::to_string(replay_vertices) + "], inout " +
-                                       replay_stream + "<SPIRV_Cross_Output> stream) { ";
-                for (u32 vertex = 0; vertex < replay_vertices; ++vertex)
-                    identity += "stream.Append(input[" + std::to_string(vertex) + "]); ";
-                identity += "}\n";
-                helper = shaders.CompileHelperHlsl(identity, Shader::SwStage::Geometry);
+                helper = shaders.CompileGeometryReplay(*last_stage, output_primitive);
             }
             face_desc.GS = helper ? D3D12_SHADER_BYTECODE{helper->dxil.data(), helper->dxil.size()}
                                   : D3D12_SHADER_BYTECODE{};
+            if (face_fragment) {
+                face_fragment = shaders.CompileFragmentInterface(
+                    std::move(face_fragment), helper ? *helper : *capture_vertex);
+                face_desc.PS = {face_fragment->dxil.data(), face_fragment->dxil.size()};
+                face_fragments.push_back(std::move(face_fragment));
+            }
             face_expansions.push_back(helper);
             face_descriptions.push_back(face_desc);
         }
     }
     if (const char* dump = std::getenv("GAME_SHADER_DUMP"); dump) {
         std::ofstream vs{std::string(dump) + "\\draw-vs.hlsl", std::ios::binary};
-        vs << vertex.binary->hlsl;
+        vs << raster_vertex->hlsl;
         if (fragment) {
             std::ofstream ps{std::string(dump) + "\\draw-ps.hlsl", std::ios::binary};
             ps << fragment->binary->hlsl;
@@ -2231,15 +3012,36 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         if (geometry) {
             std::ofstream gs{std::string(dump) + "\\draw-gs.hlsl", std::ios::binary};
             gs << geometry->binary->hlsl;
+        } else if (raster_routing.geometry || point_fill || point_expand || line_expand) {
+            std::ofstream gs{std::string(dump) + "\\draw-gs.hlsl", std::ios::binary};
+            const auto& helper = raster_routing.geometry ? raster_routing.geometry
+                                 : point_fill            ? point_fill
+                                 : point_expand          ? point_expand
+                                                         : line_expand;
+            gs << helper->hlsl;
         }
         if (hull) {
             std::ofstream hs{std::string(dump) + "\\draw-hull.hlsl", std::ios::binary};
             hs << hull->binary->hlsl;
             std::ofstream ds{std::string(dump) + "\\draw-domain.hlsl", std::ios::binary};
-            ds << domain->binary->hlsl;
+            ds << (raster_routing.producer ? raster_routing.producer : domain->binary)->hlsl;
         }
     }
     std::vector<Pipeline> submission_pipelines;
+    if (fragment) {
+        const auto& producer = capture_geometry
+                                   ? (capture_expansion ? capture_expansion : capture_vertex)
+                               : geometry                ? geometry->binary
+                               : rectangle               ? rectangle
+                               : point_fill              ? point_fill
+                               : point_expand            ? point_expand
+                               : line_expand             ? line_expand
+                               : raster_routing.geometry ? raster_routing.geometry
+                               : domain                  ? domain->binary
+                                                         : vertex.binary;
+        fragment->binary = shaders.CompileFragmentInterface(fragment->binary, *producer);
+        desc.PS = {fragment->binary->dxil.data(), fragment->binary->dxil.size()};
+    }
     const bool first_pipeline = pipelines.lower_bound(std::vector<u8>{1}) == pipelines.end();
     if (first_pipeline)
         LOG_INFO(Core, "[UWP stage] first graphics pipeline creation begin");
@@ -2258,6 +3060,28 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         LOG_INFO(Core, "[UWP stage] first graphics pipeline creation completed");
     auto pipeline = cached.state;
     auto root = cached.root;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12PipelineState>> alpha_replay_pipelines;
+    if (multi_target_alpha_emulation) {
+        alpha_replay_pipelines.reserve(alpha_output_remaps.size());
+        alpha_replay_pipelines.push_back(pipeline);
+        for (u32 pass = 1; pass < alpha_output_remaps.size(); ++pass) {
+            auto pass_desc = desc;
+            pass_desc.PS = {alpha_output_variants[pass]->dxil.data(),
+                            alpha_output_variants[pass]->dxil.size()};
+            pass_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(alpha_output_remaps[pass].format);
+            pass_desc.BlendState.RenderTarget[0] = alpha_output_blends[pass];
+            auto& pass_pipeline =
+                GetPipeline(PipelineKey(pass_desc, blob.Get(), request.depth_bounds), blob.Get(),
+                            [&](auto* signature, auto** state, D3D12_CACHED_PIPELINE_STATE saved) {
+                                pass_desc.pRootSignature = signature;
+                                pass_desc.CachedPSO = saved;
+                                return CreateGraphicsPipeline(device.Device(), pass_desc,
+                                                              request.depth_bounds, state);
+                            });
+            alpha_replay_pipelines.push_back(pass_pipeline.state);
+            submission_pipelines.push_back(pass_pipeline);
+        }
+    }
     for (auto& face_desc : face_descriptions) {
         auto& face =
             GetPipeline(PipelineKey(face_desc, blob.Get(), request.depth_bounds), blob.Get(),
@@ -2353,9 +3177,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     buffer_commands_open = true;
     struct BufferScope {
         bool& open;
-        ~BufferScope() {
-            open = false;
-        }
+        ~BufferScope() { open = false; }
     } buffer_scope{buffer_commands_open};
     for (const auto& input : pending_inputs) {
         auto& buffer = *input.view.buffer;
@@ -2375,10 +3197,22 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         for (const auto& view : gpu_views)
             if (view.buffer)
                 resources.Upload(*view.buffer, commands.Get());
-        if (request.indirect)
-            gpu_commands.RecordArguments(commands.Get(), *request.indirect, gpu_views[0],
-                                         gpu_views[1]);
-        else if (index_expansion) {
+        if (request.indirect) {
+            if (request.indirect->count > IndirectBatchPolicy::MaxCommands) {
+                if (request.indirect->count_address) {
+                    if (gpu_views.size() < 2 || !gpu_views[1].buffer)
+                        throw GpuDrawFallback{};
+                    auto& count = *gpu_views[1].buffer;
+                    resources.Barrier(count, commands.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    gpu_commands.CaptureCount(commands.Get(), count.native.Get(),
+                                              gpu_views[1].offset);
+                    resources.Barrier(count, commands.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+            } else {
+                gpu_commands.RecordArguments(commands.Get(), *request.indirect, gpu_views[0],
+                                             gpu_views[1], 0, request.indirect->count, false);
+            }
+        } else if (index_expansion) {
             const bool read_indices =
                 !index_fetch.address && (request.index_address || request.index_buffer_bound);
             gpu_commands.RecordIndices(commands.Get(), *index_expansion,
@@ -2397,6 +3231,18 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         color->sample_positions = request.sample_positions;
         ProfileSample(profile, "color_upload", 128, [&] { images.Upload(*color, commands.Get()); });
     }
+    // Depth snapshots must come from the uploaded attachment, never stale storage.
+    // Depth clears are excluded from feedback; a stencil-only clear leaves its source intact.
+    const auto upload_depth = [&] {
+        depth->sample_positions = request.sample_positions;
+        images.Upload(*depth, commands.Get(), request.depth_read_address,
+                      request.stencil_read_address);
+    };
+    const bool depth_uploaded_for_feedback = depth && allow_depth_feedback;
+    if (depth_uploaded_for_feedback)
+        upload_depth();
+
+    bool depth_feedback_bound{};
     if (draw_enabled) {
         std::array<bool, 8> attachment_writes{};
         for (u32 slot = 0; slot < colors.size(); ++slot)
@@ -2406,12 +3252,13 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                         .RenderTargetWriteMask != 0;
         const bool writes_only_first_layer =
             !geometry && !domain && !request.geometry && !request.hull && !request.domain &&
-            !request.rectangles && !request.quad_expansion && !request.point_fill && !request.line_expand &&
-            !request.flat_last && !request.viewport_transform && request.faces.empty() &&
-            !request.depth_gated &&
+            !request.rectangles && !request.quad_expansion && !request.point_fill &&
+            !request.point_expand && !request.line_expand && !request.flat_last &&
+            !request.viewport_transform && request.faces.empty() && !request.depth_gated &&
             !vertex.info.stores.Get(Shader::IR::Attribute::RenderTargetIndex);
-        bindings.SnapshotAttachmentFeedback(colors, attachment_writes, writes_only_first_layer,
-                                            commands.Get());
+        depth_feedback_bound = bindings.PrepareAttachmentFeedback(
+            colors, attachment_writes, writes_only_first_layer,
+            allow_depth_feedback ? depth : nullptr, depth_draw_written, commands.Get());
     }
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> color_handles{};
     for (u32 i = 0; i < num_render_targets; ++i) {
@@ -2428,53 +3275,63 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         color_handles[i] = rtv.Cpu(i);
         D3D12_RENDER_TARGET_VIEW_DESC view{};
         view.Format = color_view_formats[i];
+        const u32 view_layers = std::min(colors[i]->native_layers, render_area.layers);
         if (request.samples > 1) {
             view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY;
-            view.Texture2DMSArray = {0, colors[i]->native_layers};
+            view.Texture2DMSArray = {0, view_layers};
         } else {
             view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-            view.Texture2DArray = {0, 0, colors[i]->native_layers, 0};
+            view.Texture2DArray = {0, 0, view_layers, 0};
         }
         device.Device()->CreateRenderTargetView(colors[i]->Native(), &view, color_handles[i]);
     }
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> native_color_handles{};
-    if (alpha_output_remap)
-        native_color_handles[0] = color_handles[alpha_output_remap->guest_slot];
+    if (!alpha_output_remaps.empty())
+        native_color_handles[0] = color_handles[alpha_output_remaps.front().guest_slot];
     else
         native_color_handles = color_handles;
     D3D12_CPU_DESCRIPTOR_HANDLE depth_view{};
     if (depth) {
-        depth->sample_positions = request.sample_positions;
-        images.Upload(*depth, commands.Get(), request.depth_read_address,
-                      request.stencil_read_address);
-        images.Barrier(*depth, commands.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        const bool clear_depth = request.clear_depth && depth->has_depth;
-        const bool clear_stencil = request.clear_stencil && depth->has_stencil;
-        const bool readonly_clear =
-            (clear_depth || clear_stencil) && request.dsv_flags != D3D12_DSV_FLAG_NONE;
-        depth_view = dsv.Cpu(0);
-        D3D12_DEPTH_STENCIL_VIEW_DESC view{};
-        view.Format = desc.DSVFormat;
-        view.Flags = readonly_clear ? D3D12_DSV_FLAG_NONE : request.dsv_flags;
-        if (request.samples > 1) {
-            view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-            view.Texture2DMSArray = {0, depth->native_layers};
+        if (!depth_uploaded_for_feedback)
+            upload_depth();
+        RecordDepthStencilClear(images, *depth, device.Device(), commands.Get(), dsv.Cpu(2),
+                                desc.DSVFormat, request.clear_depth && depth->has_depth,
+                                request.clear_stencil && depth->has_stencil, request.depth_clear,
+                                static_cast<UINT8>(request.stencil_clear), render_area);
+
+        D3D12_DSV_FLAGS flags = request.dsv_flags;
+        if (multi_target_alpha_emulation)
+            flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        if (!depth->has_stencil)
+            flags &= ~D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        if (depth_feedback_bound)
+            flags |= D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        if (depth_feedback_bound && depth->has_stencil && !stencil_draw_written)
+            flags |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+
+        if (stencil_replay) {
+            // Replay manages the attachment and its saved stencil in its own copy/draw sequence.
+            images.Barrier(*depth, commands.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
         } else {
-            view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-            view.Texture2DArray = {0, 0, depth->native_layers};
+            auto depth_state = flags & D3D12_DSV_FLAG_READ_ONLY_DEPTH
+                                   ? D3D12_RESOURCE_STATE_DEPTH_READ
+                                   : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+            if (depth_feedback_bound)
+                depth_state |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (depth->has_stencil) {
+                const auto stencil_state = flags & D3D12_DSV_FLAG_READ_ONLY_STENCIL
+                                               ? D3D12_RESOURCE_STATE_DEPTH_READ
+                                               : D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                images.BarrierDepthStencilPlanes(*depth, commands.Get(), depth_state,
+                                                 stencil_state);
+            } else {
+                images.Barrier(*depth, commands.Get(), depth_state);
+            }
         }
+        depth_view = dsv.Cpu(0);
+        const auto view = MakeDepthView(*depth, desc.DSVFormat, flags, render_area.layers);
         device.Device()->CreateDepthStencilView(depth->Native(), &view, depth_view);
-        if (clear_depth || clear_stencil) {
-            const D3D12_CLEAR_FLAGS flags =
-                (clear_depth ? D3D12_CLEAR_FLAG_DEPTH : D3D12_CLEAR_FLAGS(0)) |
-                (clear_stencil ? D3D12_CLEAR_FLAG_STENCIL : D3D12_CLEAR_FLAGS(0));
-            commands->ClearDepthStencilView(depth_view, flags, request.depth_clear,
-                                            static_cast<UINT8>(request.stencil_clear), 0, nullptr);
-        }
-        if (readonly_clear) {
-            view.Flags = request.dsv_flags;
-            device.Device()->CreateDepthStencilView(depth->Native(), &view, depth_view);
-        }
     }
     if (stencil_replay) {
         D3D12_DEPTH_STENCIL_VIEW_DESC view{};
@@ -2493,10 +3350,12 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         commands->SOSetTargets(0, 1, &output);
     }
     commands->SetGraphicsRootSignature(root.Get());
-    commands->SetPipelineState(capture_geometry ? capture_pipeline.Get() : pipeline.Get());
+    ID3D12PipelineState* active_draw_pipeline =
+        capture_geometry ? capture_pipeline.Get() : pipeline.Get();
+    commands->SetPipelineState(active_draw_pipeline);
     if (!capture_geometry)
         SetSamplePositions(commands.Get(), request.samples, request.sample_positions);
-    std::array<u32, 20> constants{};
+    std::array<u32, sizeof(Shader::PushData) / sizeof(u32)> constants{};
     std::memcpy(constants.data(), &push, sizeof(push));
     commands->SetGraphicsRoot32BitConstants(0, constants.size(), constants.data(), 0);
     const std::array<u32, 4> base{
@@ -2507,7 +3366,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         commands->SetGraphicsRoot32BitConstants(2, request.sample_masks.size(),
                                                 request.sample_masks.data(), 0);
     if (depth_bounds_commands)
-        depth_bounds_commands->OMSetDepthBounds(request.bounds_min, request.bounds_max);
+        depth_bounds_commands->OMSetDepthBounds(native_depth_bounds.min, native_depth_bounds.max);
     bindings.Bind(commands.Get(), true, resource_slot, sampler_slot);
     if (direct_rectangle_viewport)
         commands->SetGraphicsRootConstantBufferView(viewport_slot, viewport_data);
@@ -2517,7 +3376,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     for (u32 index = 0; index < request.viewport_count; ++index)
         viewports[index] = NativeTemporalJitter().Apply(jitter_address, viewports[index]);
     commands->RSSetViewports(request.viewport_count, viewports.data());
-    commands->RSSetScissorRects(request.viewport_count, request.scissors.data());
+    commands->RSSetScissorRects(request.viewport_count, scissors.data());
     commands->OMSetRenderTargets(native_num_render_targets,
                                  native_num_render_targets ? native_color_handles.data() : nullptr,
                                  FALSE, depth ? &depth_view : nullptr);
@@ -2525,29 +3384,61 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         commands->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
     commands->OMSetBlendFactor(request.blend_factor.data());
     commands->OMSetStencilRef(request.stencil_ref);
-    if (draw_enabled && !capture_geometry)
-        BeginOcclusion();
-    if (draw_enabled) {
+    const auto execute_indirect = [&](bool indexed_draw) {
+        if (request.indirect->count > IndirectBatchPolicy::MaxCommands) {
+            for (u32 first = 0; first < request.indirect->count;) {
+                const auto batch = IndirectBatchPolicy::At(request.indirect->count, first);
+                const bool count_is_snapshot = request.indirect->count_address != 0;
+                gpu_commands.RecordArguments(commands.Get(), *request.indirect, gpu_views[0],
+                                             gpu_views[1], batch.first, batch.count,
+                                             count_is_snapshot);
+                commands->SetPipelineState(active_draw_pipeline);
+                gpu_commands.Execute(commands.Get(), root.Get(), indexed_draw, batch.count);
+                first += batch.count;
+            }
+        } else {
+            gpu_commands.Execute(commands.Get(), root.Get(), indexed_draw, request.indirect->count);
+        }
+    };
+    const auto issue_draw = [&] {
         if (index_fetch.address && !index_expansion && !request.converted_indices_are_ordinals &&
             !programmable_strip_cut) {
             commands->DrawInstanced(request.count, request.instances, 0, request.first_instance);
         } else if (indexed) {
             commands->IASetIndexBuffer(&index_view);
             if (request.indirect)
-                gpu_commands.Execute(commands.Get(), root.Get(), true, request.indirect->count);
+                execute_indirect(true);
             else
                 commands->DrawIndexedInstanced(request.count, request.instances, 0,
                                                index_fetch.address ? 0 : request.base_vertex,
                                                request.first_instance);
         } else if (request.indirect) {
-            gpu_commands.Execute(commands.Get(), root.Get(), false, request.indirect->count);
+            execute_indirect(false);
         } else {
             commands->DrawInstanced(request.count, request.instances, request.first_vertex,
                                     request.first_instance);
         }
+    };
+    if (multi_target_alpha_emulation && draw_enabled) {
+        for (u32 pass = 0; pass < alpha_output_remaps.size(); ++pass) {
+            active_draw_pipeline = alpha_replay_pipelines[pass].Get();
+            commands->SetPipelineState(active_draw_pipeline);
+            const auto target = color_handles[alpha_output_remaps[pass].guest_slot];
+            commands->OMSetRenderTargets(1, &target, FALSE, depth ? &depth_view : nullptr);
+            if (pass == 0)
+                BeginOcclusion();
+            issue_draw();
+            if (pass == 0)
+                EndOcclusion();
+        }
+    } else {
+        if (draw_enabled && !capture_geometry)
+            BeginOcclusion();
+        if (draw_enabled)
+            issue_draw();
+        if (draw_enabled && !capture_geometry)
+            EndOcclusion();
     }
-    if (draw_enabled && !capture_geometry)
-        EndOcclusion();
     if (capture_geometry) {
         gpu_commands.EndGeometry(commands.Get(), capture_stride, capture_records,
                                  capture_primitive_vertices);
@@ -2578,10 +3469,11 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 commands->SetGraphicsRoot32BitConstants(2, request.sample_masks.size(),
                                                         request.sample_masks.data(), 0);
             if (depth_bounds_commands)
-                depth_bounds_commands->OMSetDepthBounds(request.bounds_min, request.bounds_max);
+                depth_bounds_commands->OMSetDepthBounds(native_depth_bounds.min,
+                                                        native_depth_bounds.max);
             bindings.Bind(commands.Get(), true, resource_slot, sampler_slot);
             commands->RSSetViewports(request.viewport_count, viewports.data());
-            commands->RSSetScissorRects(request.viewport_count, request.scissors.data());
+            commands->RSSetScissorRects(request.viewport_count, scissors.data());
             commands->OMSetBlendFactor(request.blend_factor.data());
         }
         SetSamplePositions(commands.Get(), request.samples, request.sample_positions);
@@ -2741,7 +3633,10 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                         {{"id", id}, {"stage", stage}, {"hlsl", binary.hlsl}});
                 return id;
             };
-            const auto helper = rectangle ? rectangle : point_fill ? point_fill : line_expand;
+            const auto helper = rectangle      ? rectangle
+                                : point_fill   ? point_fill
+                                : point_expand ? point_expand
+                                               : line_expand;
             if (helper)
                 event["geometry_helper"] = record_program(*helper, u32(Shader::SwStage::Geometry));
             for (u32 bound = 0; bound < request.colors.size(); ++bound) {
@@ -2778,7 +3673,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             }
             for (u32 viewport = 0; viewport < request.viewport_count; ++viewport) {
                 const auto& v = request.viewports[viewport];
-                const auto& r = request.scissors[viewport];
+                const auto& r = scissors[viewport];
                 event["viewports"].push_back(
                     {v.TopLeftX, v.TopLeftY, v.Width, v.Height, v.MinDepth, v.MaxDepth});
                 event["scissors"].push_back({r.left, r.top, r.right, r.bottom});

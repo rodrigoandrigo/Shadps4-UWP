@@ -3,10 +3,41 @@
 #include <array>
 #include <cstring>
 #include <stdexcept>
+
+#include "video_core/renderer_vulkan/vk_common.h"
 #include <d3d12.h>
+
 #include "common/types.h"
+#include "video_core/renderer_d3d12/packed_image_format.h"
 
 namespace D3D12 {
+enum class LogicOpPackedFormat : u8 {
+    None,
+    A2B10G10R10Snorm,
+    R5G6B5,
+    A1R5G5B5,
+    R5G5B5A1,
+    B4G4R4A4,
+};
+
+inline LogicOpPackedFormat GetLogicOpPackedFormat(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR5G6B5UnormPack16:
+        return LogicOpPackedFormat::R5G6B5;
+    case vk::Format::eA1R5G5B5UnormPack16:
+        return LogicOpPackedFormat::A1R5G5B5;
+    case vk::Format::eR5G5B5A1UnormPack16:
+        return LogicOpPackedFormat::R5G5B5A1;
+    case vk::Format::eB4G4R4A4UnormPack16:
+        return LogicOpPackedFormat::B4G4R4A4;
+    case vk::Format::eA2B10G10R10SnormPack32:
+        return LogicOpPackedFormat::A2B10G10R10Snorm;
+    default:
+        return LogicOpPackedFormat::None;
+    }
+}
+DXGI_FORMAT ConvertFormat(vk::Format format);
+
 struct LogicOpFormat {
     enum class Encoding { Unorm, Snorm, Float, UnsignedFloat, Uint, Sint };
     std::array<u32, 4> bits{}, offsets{};
@@ -14,6 +45,7 @@ struct LogicOpFormat {
     bool srgb{};
     u32 bytes{};
 };
+
 inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
     using Encoding = LogicOpFormat::Encoding;
     LogicOpFormat result{};
@@ -32,7 +64,7 @@ inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
         LOGIC_FORMAT(R8G8_UNORM, 2, 8, Unorm);
         LOGIC_FORMAT(R8G8_SNORM, 2, 8, Snorm);
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        result.srgb = true;
+        return {{8, 8, 8, 8}, {0, 8, 16, 24}, Encoding::Unorm, true, 4};
         LOGIC_FORMAT(R8G8B8A8_UNORM, 4, 8, Unorm);
         LOGIC_FORMAT(R8G8B8A8_SNORM, 4, 8, Snorm);
         LOGIC_FORMAT(R16_UNORM, 1, 16, Unorm);
@@ -46,6 +78,7 @@ inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
         LOGIC_FORMAT(R16G16B16A16_FLOAT, 4, 16, Float);
         LOGIC_FORMAT(R32_FLOAT, 1, 32, Float);
         LOGIC_FORMAT(R32G32_FLOAT, 2, 32, Float);
+        LOGIC_FORMAT(R32G32B32_FLOAT, 3, 32, Float);
         LOGIC_FORMAT(R32G32B32A32_FLOAT, 4, 32, Float);
         LOGIC_FORMAT(R8_UINT, 1, 8, Uint);
         LOGIC_FORMAT(R8_SINT, 1, 8, Sint);
@@ -63,6 +96,8 @@ inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
         LOGIC_FORMAT(R32_SINT, 1, 32, Sint);
         LOGIC_FORMAT(R32G32_UINT, 2, 32, Uint);
         LOGIC_FORMAT(R32G32_SINT, 2, 32, Sint);
+        LOGIC_FORMAT(R32G32B32_UINT, 3, 32, Uint);
+        LOGIC_FORMAT(R32G32B32_SINT, 3, 32, Sint);
         LOGIC_FORMAT(R32G32B32A32_UINT, 4, 32, Uint);
         LOGIC_FORMAT(R32G32B32A32_SINT, 4, 32, Sint);
 #undef LOGIC_FORMAT
@@ -73,6 +108,10 @@ inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
                 Encoding::Unorm,
                 format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
                 4};
+    case DXGI_FORMAT_B5G6R5_UNORM:
+        return {{5, 6, 5, 0}, {11, 5, 0, 0}, Encoding::Unorm, false, 2};
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+        return {{5, 5, 5, 1}, {10, 5, 0, 15}, Encoding::Unorm, false, 2};
     case DXGI_FORMAT_B4G4R4A4_UNORM:
         return {{4, 4, 4, 4}, {8, 4, 0, 12}, Encoding::Unorm, false, 2};
     case DXGI_FORMAT_R10G10B10A2_UNORM:
@@ -83,6 +122,77 @@ inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format) {
         return {{11, 11, 10, 0}, {0, 11, 22, 0}, Encoding::UnsignedFloat, false, 4};
     default:
         throw std::runtime_error("Unsupported non-integer logic operation format");
+    }
+}
+
+inline LogicOpFormat GetPacked16LogicOpFormat(DXGI_FORMAT format, LogicOpPackedFormat packed) {
+    using PackedFormat = PackedImageFormat::Format16;
+    using Packed = LogicOpPackedFormat;
+    DXGI_FORMAT expected_format{};
+    PackedFormat layout_format{};
+    switch (packed) {
+    case Packed::R5G6B5:
+        expected_format = DXGI_FORMAT_B5G6R5_UNORM;
+        layout_format = PackedFormat::R5G6B5;
+        break;
+    case Packed::A1R5G5B5:
+        expected_format = DXGI_FORMAT_B5G5R5A1_UNORM;
+        layout_format = PackedFormat::A1R5G5B5;
+        break;
+    case Packed::R5G5B5A1:
+        expected_format = DXGI_FORMAT_B5G5R5A1_UNORM;
+        layout_format = PackedFormat::R5G5B5A1;
+        break;
+    case Packed::B4G4R4A4:
+        expected_format = DXGI_FORMAT_B4G4R4A4_UNORM;
+        layout_format = PackedFormat::B4G4R4A4;
+        break;
+    default:
+        throw std::runtime_error("Unsupported packed RGB16 logic operation format");
+    }
+    if (format != expected_format)
+        throw std::runtime_error("Packed logic operation format does not match its DXGI view");
+    const auto layout = PackedImageFormat::GetLayout16(layout_format);
+    LogicOpFormat result{};
+    result.encoding = LogicOpFormat::Encoding::Unorm;
+    result.bytes = 2;
+    for (u32 component = 0; component < layout.bits.size(); ++component) {
+        result.bits[component] = layout.bits[component];
+        result.offsets[component] = layout.guest_offsets[component];
+    }
+    return result;
+}
+
+inline LogicOpFormat GetLogicOpFormat(DXGI_FORMAT format, LogicOpPackedFormat packed) {
+    using Encoding = LogicOpFormat::Encoding;
+    if (packed == LogicOpPackedFormat::None)
+        return GetLogicOpFormat(format);
+    if (packed == LogicOpPackedFormat::A2B10G10R10Snorm) {
+        if (format != DXGI_FORMAT_R32G32B32A32_FLOAT && format != DXGI_FORMAT_R32G32B32A32_UINT)
+            throw std::runtime_error(
+                "A2B10G10R10 SNORM requires its FLOAT source or packed UINT output view");
+        return {{10, 10, 10, 2}, {0, 10, 20, 30}, Encoding::Snorm, false, 4};
+    }
+    return GetPacked16LogicOpFormat(format, packed);
+}
+
+inline LogicOpFormat GetLogicOpFormat(vk::Format format) {
+    using Encoding = LogicOpFormat::Encoding;
+    switch (format) {
+    case vk::Format::eR8Srgb:
+        return {{8, 0, 0, 0}, {0, 0, 0, 0}, Encoding::Unorm, true, 1};
+    case vk::Format::eR8G8Srgb:
+        return {{8, 8, 0, 0}, {0, 8, 0, 0}, Encoding::Unorm, true, 2};
+    case vk::Format::eA2B10G10R10SintPack32:
+        return {{10, 10, 10, 2}, {0, 10, 20, 30}, Encoding::Sint, false, 4};
+    case vk::Format::eA2B10G10R10SnormPack32:
+        return {{10, 10, 10, 2}, {0, 10, 20, 30}, Encoding::Snorm, false, 4};
+    case vk::Format::eR5G5B5A1UnormPack16:
+        return {{5, 5, 5, 1}, {11, 6, 1, 0}, Encoding::Unorm, false, 2};
+    case vk::Format::eB4G4R4A4UnormPack16:
+        return {{4, 4, 4, 4}, {4, 8, 12, 0}, Encoding::Unorm, false, 2};
+    default:
+        return GetLogicOpFormat(ConvertFormat(format));
     }
 }
 inline void CopyLogicOpTexel(const LogicOpFormat& format, u8* guest, u8* native, bool upload,

@@ -1,5 +1,31 @@
 #include "video_core/renderer_d3d12/d3d12_rasterizer.h"
 
+#include "common/hash.h"
+#include "common/logging/log.h"
+#include "core/memory.h"
+#include "shader_recompiler/frontend/decode.h"
+#include "shader_recompiler/frontend/fetch_shader.h"
+#include "shader_recompiler/frontend/opcodes.h"
+#include "video_core/amdgpu/liverpool.h"
+#include "video_core/amdgpu/rasterizer_face_culling_policy.h"
+#include "video_core/renderer_d3d12/adjacency_restart.h"
+#include "video_core/renderer_d3d12/blend_constant_policy.h"
+#include "video_core/renderer_d3d12/depth_bounds.h"
+#include "video_core/renderer_d3d12/depth_clamp_policy.h"
+#include "video_core/renderer_d3d12/draw_index_policy.h"
+#include "video_core/renderer_d3d12/draw_offset_policy.h"
+#include "video_core/renderer_d3d12/expanded_raster_bias.h"
+#include "video_core/renderer_d3d12/guest_transfer.h"
+#include "video_core/renderer_d3d12/indirect_batch_policy.h"
+#include "video_core/renderer_d3d12/logic_op_policy.h"
+#include "video_core/renderer_d3d12/manual_stencil.h"
+#include "video_core/renderer_d3d12/primitive_conversion.h"
+#include "video_core/renderer_d3d12/primitive_restart_policy.h"
+#include "video_core/renderer_d3d12/profile.h"
+#include "video_core/renderer_d3d12/rasterizer_discard_policy.h"
+#include "video_core/renderer_d3d12/stream_out_policy.h"
+#include "video_core/renderer_d3d12/tessellation_provoking_policy.h"
+#include "video_core/renderer_d3d12/viewport_state_policy.h"
 #include <algorithm>
 #include <bit>
 #include <bitset>
@@ -8,40 +34,27 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <unordered_set>
-#include "common/hash.h"
-#include "common/logging/log.h"
-#include "core/memory.h"
-#include "shader_recompiler/frontend/decode.h"
-#include "shader_recompiler/frontend/fetch_shader.h"
-#include "shader_recompiler/frontend/opcodes.h"
-#include "video_core/amdgpu/liverpool.h"
-#include "video_core/renderer_d3d12/adjacency_restart.h"
-#include "video_core/renderer_d3d12/blend_constant_policy.h"
-#include "video_core/renderer_d3d12/depth_bounds.h"
-#include "video_core/renderer_d3d12/draw_index_policy.h"
-#include "video_core/renderer_d3d12/expanded_raster_bias.h"
-#include "video_core/renderer_d3d12/guest_transfer.h"
-#include "video_core/renderer_d3d12/logic_op_policy.h"
-#include "video_core/renderer_d3d12/manual_stencil.h"
-#include "video_core/renderer_d3d12/primitive_conversion.h"
-#include "video_core/renderer_d3d12/primitive_restart_policy.h"
-#include "video_core/renderer_d3d12/profile.h"
-#include "video_core/renderer_d3d12/stream_out_policy.h"
-#include "video_core/renderer_d3d12/tessellation_provoking_policy.h"
-
 namespace D3D12 {
 namespace {
 Profile profile;
+u8 AvailableColorMask(const AmdGpu::ColorBuffer& color) {
+    if (color.GetNumberFmt() == AmdGpu::NumberFormat::Srgb &&
+        color.GetDataFmt() == AmdGpu::DataFormat::Format8)
+        return D3D12_COLOR_WRITE_ENABLE_RED;
+    if (color.GetNumberFmt() == AmdGpu::NumberFormat::Srgb &&
+        color.GetDataFmt() == AmdGpu::DataFormat::Format8_8)
+        return D3D12_COLOR_WRITE_ENABLE_RED | D3D12_COLOR_WRITE_ENABLE_GREEN;
+    return D3D12_COLOR_WRITE_ENABLE_ALL;
+}
 struct Program {
     std::array<u32, 16> user_data;
     std::vector<u32> code;
     u64 hash;
     VAddr address;
-    Shader::ShaderParams Params() const {
-        return {user_data, code, hash, address};
-    }
+    Shader::ShaderParams Params() const { return {user_data, code, hash, address}; }
 };
 Program ReadProgramImpl(Core::MemoryManager& memory, const auto& regs);
 Program ReadProgram(Core::MemoryManager& memory, const auto& regs) {
@@ -100,31 +113,6 @@ void CommonInfo(Shader::RuntimeInfo& runtime, const AmdGpu::ShaderProgram& progr
 }
 D3D12_FILL_MODE FillMode(AmdGpu::PolygonMode mode) {
     return mode == AmdGpu::PolygonMode::Line ? D3D12_FILL_MODE_WIREFRAME : D3D12_FILL_MODE_SOLID;
-}
-bool PrimitiveUsesFaceCulling(AmdGpu::PrimitiveType type) {
-    switch (type) {
-    case AmdGpu::PrimitiveType::TriangleList:
-    case AmdGpu::PrimitiveType::TriangleFan:
-    case AmdGpu::PrimitiveType::TriangleStrip:
-    case AmdGpu::PrimitiveType::PatchPrimitive:
-    case AmdGpu::PrimitiveType::AdjTriangleList:
-    case AmdGpu::PrimitiveType::AdjTriangleStrip:
-    case AmdGpu::PrimitiveType::QuadList:
-    case AmdGpu::PrimitiveType::QuadStrip:
-    case AmdGpu::PrimitiveType::Polygon:
-        return true;
-    case AmdGpu::PrimitiveType::None:
-    case AmdGpu::PrimitiveType::PointList:
-    case AmdGpu::PrimitiveType::LineList:
-    case AmdGpu::PrimitiveType::LineStrip:
-    case AmdGpu::PrimitiveType::AdjLineList:
-    case AmdGpu::PrimitiveType::AdjLineStrip:
-    case AmdGpu::PrimitiveType::RectList:
-    case AmdGpu::PrimitiveType::LineLoop:
-        return false;
-    default:
-        return true;
-    }
 }
 INT CheckedD3D12DepthBias(float value) {
     const double exact_value = value;
@@ -392,18 +380,19 @@ u32 MappedIndexCount(Core::MemoryManager& memory, VAddr address, u64 count, u32 
     }
     return low;
 }
-void SynchronizeFetchInputs(Core::MemoryManager& memory, CommandRuntime& runtime,
-                            const Program& program) {
+std::optional<Shader::Gcn::FetchShaderData> SynchronizeFetchInputs(Core::MemoryManager& memory,
+                                                                   CommandRuntime& runtime,
+                                                                   const Program& program) {
     using namespace Shader::Gcn;
     constexpr u32 FetchCallMask = u32(EncodingMask::MASK_9bit) | 0xff00;
     constexpr u32 FetchCall = u32(InstEncoding::SOP1) | (u32(OpcodeSOP1::S_SWAPPC_B64) << 8);
     if (std::ranges::none_of(program.code,
                              [](u32 word) { return (word & FetchCallMask) == FetchCall; }))
-        return;
+        return std::nullopt;
 
     Shader::Info info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, program.Params()};
     info.has_fetch_shader = true;
-    std::bitset<Shader::NUM_USER_DATA_REGS> synchronized;
+    std::optional<FetchShaderData> last_fetch;
     GcnDecodeContext decoder;
     GcnCodeSlice code{program.code.data(), program.code.data() + program.code.size()};
     while (!code.atEnd()) {
@@ -413,9 +402,6 @@ void SynchronizeFetchInputs(Core::MemoryManager& memory, CommandRuntime& runtime
         const auto slot = inst.src[0].code;
         if (slot + 1 >= info.user_data.size())
             throw std::runtime_error("Invalid D3D12 fetch shader pointer register");
-        if (synchronized.test(slot))
-            continue;
-        synchronized.set(slot);
         info.fetch_shader_sgpr_base = slot;
         const auto address = reinterpret_cast<VAddr>(GetFetchShaderCode(info, slot));
         if (!address || address % sizeof(u32))
@@ -427,12 +413,15 @@ void SynchronizeFetchInputs(Core::MemoryManager& memory, CommandRuntime& runtime
         FetchShaderData fetch;
         if (!ParseFetchShader(info, fetch, words ? words : MaxFetchWords))
             throw std::runtime_error("D3D12 fetch shader exceeds its mapped code range");
+        last_fetch = fetch;
         for (const auto& attribute : fetch.attributes) {
             const auto descriptor = attribute.DescriptorAddress(info);
             if (descriptor)
-                static_cast<void>(runtime.AcquireCpuAccess(descriptor, sizeof(AmdGpu::Buffer), false));
+                static_cast<void>(
+                    runtime.AcquireCpuAccess(descriptor, sizeof(AmdGpu::Buffer), false));
         }
     }
+    return last_fetch;
 }
 void ReadIndexBuffer(Core::MemoryManager& memory, VAddr address, u32 capacity, u32 bytes,
                      AmdGpu::IndexSwapMode swap, u32 prefix, std::span<u32> output,
@@ -497,9 +486,9 @@ std::vector<ResourceCache::Range> ResolveBacking(Core::MemoryManager& memory, VA
  * against the SO vertex stride register and every draw with a new configuration dumps
  * its full user data so a real game trace can confirm or correct the convention.
  */
-std::array<VAddr, 4> ResolveStreamOutBases(
-    std::span<const u32, Shader::ShaderParams::NumShaderUserData> user_data, u32 buffer_mask,
-    u32 vtx_stride) {
+std::array<VAddr, 4>
+ResolveStreamOutBases(std::span<const u32, Shader::ShaderParams::NumShaderUserData> user_data,
+                      u32 buffer_mask, u32 vtx_stride) {
     static constexpr u32 sharp_dwords = sizeof(AmdGpu::Buffer) / sizeof(u32);
     struct SoCandidate {
         u32 offset{};
@@ -627,9 +616,11 @@ void Rasterizer::InitializeRuntime(CommandRuntime& target) {
             return memory.BackingRangesOverlap(first, first_size, second, second_size);
         });
     D3D12_FEATURE_DATA_D3D12_OPTIONS13 options{};
-    alpha_blend_factor_supported = SUCCEEDED(target.Device().Device()->CheckFeatureSupport(
-                                       D3D12_FEATURE_D3D12_OPTIONS13, &options, sizeof(options))) &&
-                                   options.AlphaBlendFactorSupported;
+    const bool options13_supported = SUCCEEDED(target.Device().Device()->CheckFeatureSupport(
+        D3D12_FEATURE_D3D12_OPTIONS13, &options, sizeof(options)));
+    alpha_blend_factor_supported = options13_supported && options.AlphaBlendFactorSupported;
+    inverted_viewport_depth_supported =
+        options13_supported && options.InvertedViewportDepthFlipsZSupported;
     target.SetMemoryAccess([this](std::span<const ResourceCache::Range> ranges) {
         std::vector<std::pair<VAddr, u64>> access;
         access.reserve(ranges.size());
@@ -756,11 +747,13 @@ Rasterizer::~Rasterizer() {
     memory.EnableGpuImageTracking(false);
     memory.SetRasterizer(nullptr);
 }
-std::shared_ptr<VideoCore::ResidentFrame> Rasterizer::CapturePresentation(
-    const VideoCore::ImageInfo& info) {
-    Core::MemoryManager::GuestCopyScope scope{&memory};
+std::shared_ptr<VideoCore::ResidentFrame>
+Rasterizer::CapturePresentation(const VideoCore::ImageInfo& info) {
     std::shared_ptr<VideoCore::ResidentFrame> result;
-    Execute([&] { result = runtime->CapturePresentation(info); });
+    Execute([&] {
+        Core::MemoryManager::GuestCopyScope scope{&memory};
+        result = runtime->CapturePresentation(info);
+    });
     return result;
 }
 void Rasterizer::Read(VAddr address, std::span<u8> data) {
@@ -842,12 +835,18 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     }
     Core::MemoryManager::GuestCopyScope scope{&memory};
     const auto& regs = liverpool.regs;
+    const bool primitive_restart = IsPrimitiveRestartEnabled(regs.enable_primitive_restart);
     if (indirect && indirect->gpu &&
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Normal &&
         regs.color_control.mode != AmdGpu::ColorControl::OperationMode::Disable)
         throw GpuDrawFallback{};
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Resolve) {
         const auto& source_buffer = regs.color_buffers[0];
+        const auto& destination_buffer = regs.color_buffers[1];
+        if (!source_buffer || !destination_buffer ||
+            source_buffer.BaseSlice() >= source_buffer.NumSlices() ||
+            destination_buffer.BaseSlice() >= destination_buffer.NumSlices())
+            throw std::runtime_error("D3D12 color resolve requires two valid color views");
         const bool uses_fmask =
             source_buffer && source_buffer.info.compression && source_buffer.FmaskAddress() &&
             (source_buffer.attrib.num_samples_log2 || source_buffer.attrib.num_fragments_log2);
@@ -856,33 +855,27 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                 runtime->MaterializeColorClear(
                     regs.color_buffers[i],
                     VideoCore::ImageInfo{regs.color_buffers[i], liverpool.last_cb_extent[i]});
-        const VideoCore::ImageInfo source{regs.color_buffers[0], liverpool.last_cb_extent[0]};
-        const VideoCore::ImageInfo destination{regs.color_buffers[1], liverpool.last_cb_extent[1]};
-        runtime->Resolve(source, destination, regs.color_buffers[0].BaseSlice(),
-                         regs.color_buffers[1].BaseSlice(), 0,
-                         uses_fmask ? &source_buffer : nullptr);
+        const VideoCore::ImageInfo source{source_buffer, liverpool.last_cb_extent[0]};
+        const VideoCore::ImageInfo destination{destination_buffer, liverpool.last_cb_extent[1]};
+        runtime->Resolve(source, destination, source_buffer.BaseSlice(),
+                         destination_buffer.BaseSlice(), 0, uses_fmask ? &source_buffer : nullptr);
         return;
-    }
-    if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
-        for (u32 i = 0; i < std::size(regs.color_buffers); ++i) {
-            const auto& buffer = regs.color_buffers[i];
-            if (!buffer || !buffer.info.compression || !buffer.FmaskAddress() ||
-                (!buffer.attrib.num_samples_log2 && !buffer.attrib.num_fragments_log2))
-                continue;
-            throw std::runtime_error(fmt::format(
-                "Unsupported D3D12 FMASK sample-map decompression on MRT{}: address={:#x}, "
-                "coverage_log2={}, fragments_log2={}",
-                i, buffer.FmaskAddress(), u32(buffer.attrib.num_samples_log2),
-                u32(buffer.attrib.num_fragments_log2)));
-        }
     }
     if (regs.color_control.mode == AmdGpu::ColorControl::OperationMode::EliminateFastClear ||
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress) {
-        for (u32 i = 0; i < std::size(regs.color_buffers); ++i)
-            if (regs.color_buffers[i])
-                runtime->MaterializeColorClear(
-                    regs.color_buffers[i],
-                    VideoCore::ImageInfo{regs.color_buffers[i], liverpool.last_cb_extent[i]});
+        const bool decompress =
+            regs.color_control.mode == AmdGpu::ColorControl::OperationMode::FmaskDecompress;
+        for (u32 i = 0; i < std::size(regs.color_buffers); ++i) {
+            const auto& buffer = regs.color_buffers[i];
+            if (!buffer)
+                continue;
+            const bool has_fmask =
+                buffer.info.compression && buffer.FmaskAddress() &&
+                (buffer.attrib.num_samples_log2 || buffer.attrib.num_fragments_log2);
+            runtime->MaterializeColorClear(
+                buffer, VideoCore::ImageInfo{buffer, liverpool.last_cb_extent[i]},
+                decompress && has_fmask);
+        }
         return;
     }
     if (regs.primitive_type == AmdGpu::PrimitiveType::None)
@@ -963,7 +956,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     const bool adjacency_list = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineList ||
                                 regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleList;
     const bool preserve_adjacency_list_restart = PreserveAdjacencyListForRestartConversion(
-        indexed, regs.enable_primitive_restart != 0, adjacency_list, has_geometry);
+        indexed, primitive_restart != 0, adjacency_list, has_geometry);
     u32 strmout_buffer_mask{};
     if (has_geometry && regs.vgt_gs_mode.onchip == 2)
         throw std::runtime_error("Invalid guest geometry on-chip mode");
@@ -991,12 +984,12 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     auto vs =
         ReadProgram(memory, tessellation ? regs.ls_program
                                          : (has_geometry ? regs.es_program : regs.vs_program));
-    SynchronizeFetchInputs(memory, *runtime, vs);
+    const auto vertex_fetch = SynchronizeFetchInputs(memory, *runtime, vs);
     Program hs{}, ds{};
     if (tessellation) {
         hs = ReadProgram(memory, regs.hs_program);
         ds = ReadProgram(memory, has_geometry ? regs.es_program : regs.vs_program);
-        SynchronizeFetchInputs(memory, *runtime, ds);
+        static_cast<void>(SynchronizeFetchInputs(memory, *runtime, ds));
     }
     Program gs{}, copy{};
     if (has_geometry) {
@@ -1012,6 +1005,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         depth_gated = false;
     }
     CommandRuntime::DrawRequest draw{vs.Params(), ps.Params()};
+    draw.rasterizer_discard = regs.clipper_control.dx_rasterization_kill;
     draw.samples = regs.aa_config.NumSamples();
     if (draw.samples > 16)
         throw std::runtime_error("Guest raster sample count exceeds D3D12 limits");
@@ -1230,8 +1224,12 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             NormalizeMinMaxBlend(target.BlendOpAlpha, target.SrcBlendAlpha, target.DestBlendAlpha,
                                  color.GetNumberFmt());
         }
+        const u32 channels = PaddedColorChannels(draw.colors.back().pixel_format);
+        const u32 visible_mask = channels ? (1u << channels) - 1 : 15u;
         target.RenderTargetWriteMask =
-            color_writes_suppressed ? 0u : regs.color_target_mask.GetMask(i);
+            color_writes_suppressed
+                ? 0u
+                : (regs.color_target_mask.GetMask(i) & AvailableColorMask(color));
     }
     draw.blend_factor = regs.blend_constants;
     using BlendPolicyFactor = BlendConstantPolicy::Factor;
@@ -1310,12 +1308,16 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     const bool triangle_output =
         has_geometry ? regs.vgt_gs_out_prim_type.GetPrimitiveType(0) ==
                            AmdGpu::GsOutputPrimitiveType::TriangleStrip
-                     : !tessellation ||
-                           regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCw ||
-                           regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCcw;
+        : tessellation
+            ? regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCw ||
+                  regs.tess_config.topology == AmdGpu::TessellationTopology::TriangleCcw
+            : AmdGpu::RasterizerFaceCullingPolicy::PrimitiveUsesFaceCulling(regs.primitive_type) ||
+                  regs.primitive_type == AmdGpu::PrimitiveType::RectList;
     if (!triangle_output)
         front_mode = back_mode = AmdGpu::PolygonMode::Fill;
-    const bool primitive_culling = PrimitiveUsesFaceCulling(regs.primitive_type);
+    const bool primitive_culling = AmdGpu::RasterizerFaceCullingPolicy::ShouldCullFaces(
+        regs.primitive_type, has_geometry, regs.vgt_gs_out_prim_type.GetPrimitiveType(0),
+        tessellation, regs.tess_config.topology);
     const bool front_visible = !primitive_culling || !polygon.cull_front;
     const bool back_visible = !primitive_culling || !polygon.cull_back;
     AmdGpu::PolygonMode polygon_mode = front_visible ? front_mode : back_mode;
@@ -1323,6 +1325,11 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     const bool front_point = front_visible && front_mode == AmdGpu::PolygonMode::Point;
     const bool back_point = back_visible && back_mode == AmdGpu::PolygonMode::Point;
     const bool point_face = front_point || back_point;
+    draw.point_expand = has_geometry ? regs.vgt_gs_out_prim_type.GetPrimitiveType(0) ==
+                                           AmdGpu::GsOutputPrimitiveType::PointList
+                        : tessellation
+                            ? regs.tess_config.topology == AmdGpu::TessellationTopology::Point
+                            : regs.primitive_type == AmdGpu::PrimitiveType::PointList;
     const float front_bias_offset =
         polygon.enable_polygon_offset_front ? regs.poly_offset.front_offset : 0.f;
     const float back_bias_offset =
@@ -1373,7 +1380,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         !regs.IsClipDisabled() &&
         !(regs.vs_output_control.vs_out_misc_enable &&
           regs.vs_output_control.use_vtx_viewport_idx) &&
-        !regs.enable_primitive_restart &&
+        !primitive_restart &&
         (regs.primitive_type == AmdGpu::PrimitiveType::TriangleList ||
          regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip);
     const bool stencil_ref_export = regs.depth_shader_control.stencil_test_val_export_enable ||
@@ -1425,6 +1432,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                   regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
                   (tessellation && regs.primitive_type == AmdGpu::PrimitiveType::PatchPrimitive &&
                    regs.tess_config.topology == AmdGpu::TessellationTopology::Line);
+    draw.line_primitive = line_primitive;
     const float line_width = regs.line_control.Width();
     const float stipple_scale = regs.line_stipple_scale.Scale();
     const float line_pattern_scale =
@@ -1449,9 +1457,6 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                                   !tessellation && !face_passes && !line_expand && !depth_gated &&
                                   !polygon.NeedsBias() && !regs.clipper_control.clip_disable &&
                                   !strmout_buffer_mask;
-    const bool point_cpu =
-        point_face && !face_passes && !tessellation && !has_geometry && !rectangle_points;
-
     draw.rasterizer.FillMode = FillMode(polygon_mode);
     draw.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
     if (primitive_culling) {
@@ -1462,6 +1467,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     draw.rasterizer.FrontCounterClockwise =
         polygon.front_face == AmdGpu::FrontFace::CounterClockwise;
     draw.rasterizer.DepthClipEnable = regs.clipper_control.ZclipEnable();
+    draw.guest_depth_clamp_enabled = !regs.depth_render_override.disable_viewport_clamp;
     if (polygon.NeedsBias()) {
         const bool front = polygon.enable_polygon_offset_front;
         const float offset = front ? regs.poly_offset.front_offset : regs.poly_offset.back_offset;
@@ -1615,50 +1621,129 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     draw.clear_stencil = clear_stencil;
     draw.depth_clear = regs.depth_clear;
     draw.stencil_clear = regs.stencil_clear;
+    std::array<bool, AmdGpu::NUM_VIEWPORTS> empty_viewport_scissors{};
     const auto& vp = regs.viewports[0];
+    const bool viewport_depth_observable =
+        RasterizerLogic::DepthTestCanObserveFragmentDepth(
+            draw.depth.DepthEnable != FALSE, draw.depth.DepthFunc == D3D12_COMPARISON_FUNC_ALWAYS,
+            draw.depth.DepthFunc == D3D12_COMPARISON_FUNC_NEVER,
+            draw.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO) ||
+        (regs.ps_input_addr.pos_z_float_ena && regs.ps_input_ena.pos_z_float_ena);
     const bool clip_disabled = regs.IsClipDisabled();
+    const bool multi_viewport =
+        regs.vs_output_control.vs_out_misc_enable && regs.vs_output_control.use_vtx_viewport_idx;
     const float xscale = regs.viewport_control.xscale_enable ? vp.xscale : 1;
     const float yscale = regs.viewport_control.yscale_enable ? vp.yscale : 1;
     const float xoffset = regs.viewport_control.xoffset_enable ? vp.xoffset : 0;
     const float yoffset = regs.viewport_control.yoffset_enable ? vp.yoffset : 0;
-    const float zscale = regs.viewport_control.zscale_enable ? vp.zscale : 1;
-    const float zoffset = regs.viewport_control.zoffset_enable ? vp.zoffset : 0;
-    const float min_depth = regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW
-                                ? zoffset - zscale
-                                : zoffset;
-    const float max_depth = zoffset + zscale;
-    if (!std::isfinite(min_depth) || !std::isfinite(max_depth) || min_depth > max_depth)
-        throw std::runtime_error("Invalid D3D12 guest viewport depth range");
-    if (depth_bounds && !RasterizerLogic::IsDepthRangeWithinZeroToOne(min_depth, max_depth))
-        throw std::runtime_error(
-            "Guest depth bounds with an unrestricted viewport depth range are unsupported");
-    if (xscale == 0 || yscale == 0 || !std::isfinite(xscale) || !std::isfinite(yscale) ||
-        !std::isfinite(xoffset) || !std::isfinite(yoffset))
+    const auto viewport_depth = [&](u32 index, float near_depth, float far_depth,
+                                    D3D12_VIEWPORT& viewport) {
+        const bool in_unit_interval =
+            RasterizerLogic::AreDepthEndpointsWithinZeroToOne(near_depth, far_depth);
+        if (!std::isfinite(near_depth) || !std::isfinite(far_depth) ||
+            ((depth_bounds || near_depth > far_depth) && !in_unit_interval))
+            throw std::runtime_error("Unsupported D3D12 guest viewport depth endpoints");
+        viewport.MinDepth = std::clamp(near_depth, 0.f, 1.f);
+        viewport.MaxDepth = std::clamp(far_depth, 0.f, 1.f);
+        if (near_depth <= far_depth || inverted_viewport_depth_supported)
+            return;
+        // These draws already have a lossless primitive capture path. Swap
+        // endpoints and reverse clip-space Z on playback, not in guest VS.
+        const bool strip = regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip;
+        const bool index_order = !indexed || !regs.enable_primitive_restart ||
+                                 CanUseNativeStripCut(indexed, regs.enable_primitive_restart, strip,
+                                                      regs.primitive_restart_index);
+        const bool supported =
+            !clip_disabled && draw.rasterizer.DepthClipEnable && !has_geometry && !tessellation &&
+            !face_passes && !point_face && !line_expand &&
+            polygon_mode == AmdGpu::PolygonMode::Fill && !polygon.NeedsBias() && !depth_gated &&
+            !strmout_buffer_mask && index_order &&
+            (strip || regs.primitive_type == AmdGpu::PrimitiveType::TriangleList);
+        if (!supported)
+            throw std::runtime_error("Guest reversed viewport depth requires native support");
+        if (indirect && indirect->gpu)
+            throw GpuDrawFallback{};
+        std::swap(viewport.MinDepth, viewport.MaxDepth);
+        draw.viewport_flags[index] |= RasterizerLogic::InvertViewportDepth;
+        draw.viewport_transform = true;
+    };
+    const bool primary_xy_finite = std::isfinite(xscale) && std::isfinite(yscale) &&
+                                   std::isfinite(xoffset) && std::isfinite(yoffset);
+    const bool primary_xy_fallback =
+        ViewportStatePolicy::ShouldUseDummyPrimaryViewport(multi_viewport, primary_xy_finite);
+    if (!primary_xy_finite && !primary_xy_fallback)
         throw std::runtime_error("D3D12 guest viewport orientation is not implemented");
-    draw.flip_y = yscale > 0;
-    draw.flip_x = xscale < 0;
-    draw.viewport_xy[0] = {xscale, yscale, xoffset, yoffset};
-    draw.viewport_flags[0] =
-        (xscale < 0 ? 1u : 0u) | (yscale > 0 ? 2u : 0u) | (clip_disabled ? 4u : 0u);
-    draw.viewport_transform = clip_disabled;
-    draw.viewports[0] = {xoffset - std::abs(xscale),
-                         yoffset - std::abs(yscale),
-                         std::abs(xscale) * 2,
-                         std::abs(yscale) * 2,
-                         std::clamp(min_depth, 0.f, 1.f),
-                         std::clamp(max_depth, 0.f, 1.f)};
-    if (clip_disabled) {
-        draw.flip_y = true;
-        draw.flip_x = false;
-        draw.viewports[0].TopLeftX = draw.viewports[0].TopLeftY = 0;
-        draw.viewports[0].Width = draw.viewports[0].Height = 16384;
+    draw.flip_y = !primary_xy_fallback && yscale > 0;
+    draw.flip_x = !primary_xy_fallback && xscale < 0;
+    draw.viewport_xy[0] = primary_xy_fallback
+                              ? std::array<float, 4>{1.f, 1.f, 0.f, 0.f}
+                              : std::array<float, 4>{xscale, yscale, xoffset, yoffset};
+    draw.viewport_flags[0] = (primary_xy_fallback ? 0u : (xscale < 0 ? 1u : 0u)) |
+                             (primary_xy_fallback ? 0u : (yscale > 0 ? 2u : 0u)) |
+                             (clip_disabled ? 4u : 0u);
+    draw.viewport_transform = clip_disabled || primary_xy_fallback;
+    const bool primary_dummy_viewport =
+        primary_xy_fallback || ViewportStatePolicy::HasZeroScale(xscale, yscale);
+    if (primary_dummy_viewport) {
+        draw.viewports[0] = ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+        empty_viewport_scissors[0] = true;
+    } else {
+        const float zscale = regs.viewport_control.zscale_enable ? vp.zscale : 1;
+        const float zoffset = regs.viewport_control.zoffset_enable ? vp.zoffset : 0;
+        const float min_depth = regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW
+                                    ? zoffset - zscale
+                                    : zoffset;
+        const float max_depth = zoffset + zscale;
+        if (!std::isfinite(min_depth) || !std::isfinite(max_depth))
+            throw std::runtime_error("Invalid D3D12 guest viewport depth range");
+        const bool primary_unrestricted_depth_range =
+            RasterizerLogic::RequiresUnrestrictedViewportDepthRange(min_depth, max_depth);
+        const bool primary_depth_fallback =
+            ViewportStatePolicy::ShouldUseDummyViewportForUnrepresentableDepthRange(
+                multi_viewport, primary_unrestricted_depth_range);
+        if (primary_depth_fallback) {
+            draw.viewports[0] = ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+            empty_viewport_scissors[0] = true;
+        } else {
+            if (primary_unrestricted_depth_range && viewport_depth_observable)
+                throw std::runtime_error(
+                    fmt::format("D3D12 observable viewport depth outside [0, 1]: min={} max={} "
+                                "depth_enabled={} fragment_z={}",
+                                min_depth, max_depth, draw.depth.DepthEnable,
+                                u32(regs.ps_input_ena.pos_z_float_ena)));
+            const auto viewport_depth_range =
+                RasterizerLogic::ClampViewportDepthRangeToZeroToOne(min_depth, max_depth);
+            if (depth_bounds &&
+                !RasterizerLogic::IsDepthRangeIntersectingZeroToOne(min_depth, max_depth))
+                throw std::runtime_error(
+                    "Guest depth-bounds test requires a finite viewport depth range "
+                    "intersecting [0, 1]");
+            draw.viewports[0] = {xoffset - std::abs(xscale),     yoffset - std::abs(yscale),
+                                 std::abs(xscale) * 2,           std::abs(yscale) * 2,
+                                 viewport_depth_range.min_depth, viewport_depth_range.max_depth};
+            if (min_depth > max_depth)
+                viewport_depth(0, min_depth, max_depth, draw.viewports[0]);
+            if (clip_disabled) {
+                draw.flip_y = true;
+                draw.flip_x = false;
+                draw.viewports[0].TopLeftX = draw.viewports[0].TopLeftY = 0;
+                draw.viewports[0].Width = draw.viewports[0].Height = 16384;
+            }
+            if (polygon.enable_window_offset) {
+                draw.viewports[0].TopLeftX += regs.window_offset.window_x_offset;
+                draw.viewports[0].TopLeftY += regs.window_offset.window_y_offset;
+            }
+        }
     }
-    if (polygon.enable_window_offset) {
-        draw.viewports[0].TopLeftX += regs.window_offset.window_x_offset;
-        draw.viewports[0].TopLeftY += regs.window_offset.window_y_offset;
+    const bool primary_bounds_valid = ViewportStatePolicy::FitsD3D12ViewportBounds(
+        draw.viewports[0], D3D12_VIEWPORT_BOUNDS_MIN, D3D12_VIEWPORT_BOUNDS_MAX);
+    if (ViewportStatePolicy::ShouldRejectViewportBounds(multi_viewport, primary_bounds_valid)) {
+        throw std::runtime_error("D3D12 guest viewport exceeds native viewport bounds");
     }
-    const bool multi_viewport =
-        regs.vs_output_control.vs_out_misc_enable && regs.vs_output_control.use_vtx_viewport_idx;
+    if (!primary_bounds_valid) {
+        draw.viewports[0] = ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+        empty_viewport_scissors[0] = true;
+    }
     draw.viewport_index_enabled = multi_viewport;
     draw.viewport_count = multi_viewport ? AmdGpu::NUM_VIEWPORTS : 1;
     if (multi_viewport) {
@@ -1668,6 +1753,16 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             const float iyscale = regs.viewport_control.yscale_enable ? ivp.yscale : 1;
             const float ixoffset = regs.viewport_control.xoffset_enable ? ivp.xoffset : 0;
             const float iyoffset = regs.viewport_control.yoffset_enable ? ivp.yoffset : 0;
+            if (!ViewportStatePolicy::HasUsableViewportScale(std::isfinite(ixscale),
+                                                             std::isfinite(iyscale),
+                                                             ixscale != 0.0f, iyscale != 0.0f)) {
+                draw.viewports[index] =
+                    ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+                empty_viewport_scissors[index] = true;
+                continue;
+            }
+            const bool viewport_xy_finite = std::isfinite(ixscale) && std::isfinite(iyscale) &&
+                                            std::isfinite(ixoffset) && std::isfinite(iyoffset);
             const float izscale = regs.viewport_control.zscale_enable ? ivp.zscale : 1;
             const float izoffset = regs.viewport_control.zoffset_enable ? ivp.zoffset : 0;
             const float imin_depth = regs.clipper_control.clip_space == AmdGpu::ClipSpace::MinusWToW
@@ -1675,34 +1770,55 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                                          : izoffset;
             const float imax_depth = izoffset + izscale;
             D3D12_VIEWPORT out{};
-            if (depth_bounds &&
-                !RasterizerLogic::IsDepthRangeWithinZeroToOne(imin_depth, imax_depth))
-                throw std::runtime_error(
-                    "Guest depth bounds with an unrestricted viewport depth range are unsupported");
-            if (!std::isfinite(imin_depth) || !std::isfinite(imax_depth) ||
-                imin_depth > imax_depth) {
-                out.MinDepth = 0.f;
-                out.MaxDepth = 1.f;
-                draw.viewports[index] = out;
+            const bool secondary_unrestricted_depth_range =
+                viewport_xy_finite &&
+                RasterizerLogic::RequiresUnrestrictedViewportDepthRange(imin_depth, imax_depth);
+            const bool secondary_depth_fallback =
+                ViewportStatePolicy::ShouldUseDummyViewportForUnrepresentableDepthRange(
+                    multi_viewport, secondary_unrestricted_depth_range);
+            if (depth_bounds && !secondary_depth_fallback &&
+                !RasterizerLogic::IsDepthRangeIntersectingZeroToOne(imin_depth, imax_depth))
+                throw std::runtime_error("Guest depth-bounds test requires a finite viewport depth "
+                                         "range intersecting [0, 1]");
+            if (std::isnan(imin_depth) || std::isnan(imax_depth)) {
+                draw.viewports[index] =
+                    ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+                empty_viewport_scissors[index] = true;
                 continue;
             }
-            out.MinDepth = std::clamp(imin_depth, 0.f, 1.f);
-            out.MaxDepth = std::clamp(imax_depth, 0.f, 1.f);
-            if (ixscale == 0 || iyscale == 0 || !std::isfinite(ixscale) ||
-                !std::isfinite(iyscale) || !std::isfinite(ixoffset) || !std::isfinite(iyoffset)) {
-                draw.viewports[index] = out;
+            if (secondary_unrestricted_depth_range && !secondary_depth_fallback &&
+                viewport_depth_observable)
+                throw std::runtime_error(
+                    "D3D12 cannot represent guest viewport depth outside [0, 1]");
+            if (!viewport_xy_finite) {
+                draw.viewports[index] =
+                    ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+                empty_viewport_scissors[index] = true;
                 continue;
             }
             draw.viewport_xy[index] = {ixscale, iyscale, ixoffset, iyoffset};
             draw.viewport_flags[index] =
                 (ixscale < 0 ? 1u : 0u) | (iyscale > 0 ? 2u : 0u) | (clip_disabled ? 4u : 0u);
             draw.viewport_transform |= draw.viewport_flags[index] != draw.viewport_flags[0];
+            if (secondary_depth_fallback) {
+                draw.viewports[index] =
+                    ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+                empty_viewport_scissors[index] = true;
+                continue;
+            }
+            const auto viewport_depth_range =
+                RasterizerLogic::ClampViewportDepthRangeToZeroToOne(imin_depth, imax_depth);
+            out.MinDepth = viewport_depth_range.min_depth;
+            out.MaxDepth = viewport_depth_range.max_depth;
             out = {ixoffset - std::abs(ixscale),
                    iyoffset - std::abs(iyscale),
                    std::abs(ixscale) * 2,
                    std::abs(iyscale) * 2,
                    out.MinDepth,
                    out.MaxDepth};
+            if (imin_depth > imax_depth)
+                viewport_depth(index, imin_depth, imax_depth, out);
+            draw.viewport_transform |= draw.viewport_flags[index] != draw.viewport_flags[0];
             if (clip_disabled) {
                 out.TopLeftX = out.TopLeftY = 0;
                 out.Width = out.Height = 16384;
@@ -1710,6 +1826,18 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             if (polygon.enable_window_offset) {
                 out.TopLeftX += regs.window_offset.window_x_offset;
                 out.TopLeftY += regs.window_offset.window_y_offset;
+            }
+            const bool viewport_bounds_valid = ViewportStatePolicy::FitsD3D12ViewportBounds(
+                out, D3D12_VIEWPORT_BOUNDS_MIN, D3D12_VIEWPORT_BOUNDS_MAX);
+            if (ViewportStatePolicy::ShouldRejectViewportBounds(multi_viewport,
+                                                                viewport_bounds_valid)) {
+                throw std::runtime_error("D3D12 guest viewport exceeds native viewport bounds");
+            }
+            if (!viewport_bounds_valid) {
+                draw.viewports[index] =
+                    ViewportStatePolicy::MakeDummyViewport<D3D12_VIEWPORT>(0.f, 1.f);
+                empty_viewport_scissors[index] = true;
+                continue;
             }
             draw.viewports[index] = out;
         }
@@ -1747,14 +1875,22 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             rect.bottom = rect.top;
         return rect;
     };
-    draw.scissors[0] = clip_scissor(0);
+    const auto viewport_scissor = [&](u32 index) {
+        const auto rect = clip_scissor(index);
+        return empty_viewport_scissors[index] ? RasterizerDiscardPolicy::EmptyScissor(rect) : rect;
+    };
+    draw.scissors[0] = viewport_scissor(0);
     if (multi_viewport) {
         for (u32 index = 1; index < AmdGpu::NUM_VIEWPORTS; ++index)
-            draw.scissors[index] = clip_scissor(index);
+            draw.scissors[index] = viewport_scissor(index);
     }
     if (triangle_output && primitive_culling && polygon.cull_front && polygon.cull_back)
         draw.scissors.fill({});
-    draw.push = {xoffset, yoffset, xscale, yscale, {}};
+    draw.push = {primary_xy_fallback ? 0.f : xoffset,
+                 primary_xy_fallback ? 0.f : yoffset,
+                 primary_xy_fallback ? 1.f : xscale,
+                 primary_xy_fallback ? 1.f : yscale,
+                 {}};
     static_assert(sizeof(regs.clip_user_data) == sizeof(draw.clip_planes));
     std::memcpy(draw.clip_planes.data(), regs.clip_user_data.data(), sizeof(draw.clip_planes));
     if (line_expand) {
@@ -1775,7 +1911,10 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     switch (regs.primitive_type) {
     case AmdGpu::PrimitiveType::PatchPrimitive: {
         const auto points = regs.ls_hs_config.hs_input_control_points;
-        if (!tessellation || !points || points > 32 || regs.enable_primitive_restart)
+        const bool unsupported_patch_restart = indexed && primitive_restart &&
+                                               regs.primitive_restart_index != 0xffff &&
+                                               regs.primitive_restart_index != UINT32_MAX;
+        if (!tessellation || !points || points > 32 || unsupported_patch_restart)
             throw std::runtime_error("Invalid native tessellation patch topology");
         draw.topology =
             D3D_PRIMITIVE_TOPOLOGY(D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST + points - 1);
@@ -1852,12 +1991,26 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
          (polygon_mode == AmdGpu::PolygonMode::Line && !rectangle_wireframe)))
         throw std::runtime_error(
             "D3D12 RectList point/wireframe state requires unsupported vertex lowering");
+    const auto fetch_user_data_offset = [&](s8 sgpr) -> std::optional<u32> {
+        if (sgpr < 0)
+            return std::nullopt;
+        const auto index = static_cast<size_t>(sgpr);
+        if (index >= vs.user_data.size())
+            throw std::runtime_error("D3D12 fetch offset SGPR exceeds user data");
+        return vs.user_data[index];
+    };
+    const auto direct_offsets =
+        !indirect && vertex_fetch
+            ? DrawOffsetPolicy::ResolveDirectDrawOffsets(
+                  regs.index_offset, fetch_user_data_offset(vertex_fetch->vertex_offset_sgpr),
+                  fetch_user_data_offset(vertex_fetch->instance_offset_sgpr))
+            : DrawOffsetPolicy::DirectDrawOffsets{regs.index_offset, 0};
     draw.count = regs.num_indices;
     draw.instances = regs.num_instances.NumInstances();
+    draw.first_instance = indirect ? indirect->first_instance : direct_offsets.instance;
     if (indirect) {
         draw.count = indirect->count;
         draw.instances = indirect->instances;
-        draw.first_instance = indirect->first_instance;
         index_offset = indirect->first;
     }
     if (!draw.count || !draw.instances) {
@@ -1869,9 +2022,8 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip ||
         regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
         regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
-    const bool native_strip_restart =
-        CanUseNativeStripCut(indexed, regs.enable_primitive_restart, native_strip_topology,
-                             regs.primitive_restart_index);
+    const bool native_strip_restart = CanUseNativeStripCut(
+        indexed, primitive_restart, native_strip_topology, regs.primitive_restart_index);
     if (indexed) {
         const u32 size = regs.index_buffer_type.index_type == AmdGpu::IndexType::Index16 ? 2 : 4;
         const VAddr base = regs.index_base_address.Address();
@@ -1905,10 +2057,11 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             throw GpuDrawFallback{};
         draw.index_format = size == 2 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
         draw.index_swap = regs.index_buffer_type.swap_mode;
-        draw.base_vertex = indirect ? indirect->base_vertex : regs.index_offset;
+        draw.base_vertex =
+            indirect ? indirect->base_vertex : static_cast<s32>(direct_offsets.vertex);
         const bool adjacency_strip = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
                                      regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
-        if (regs.enable_primitive_restart && adjacency_strip && !native_strip_restart) {
+        if (primitive_restart && adjacency_strip && !native_strip_restart) {
             if (regs.primitive_restart_index != 0xffff &&
                 regs.primitive_restart_index != UINT32_MAX)
                 throw std::runtime_error(
@@ -1918,7 +2071,25 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             draw.strip_cut = size == 2 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
                                        : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
     } else
-        draw.first_vertex = indirect ? indirect->first : regs.index_offset;
+        draw.first_vertex = indirect ? indirect->first : direct_offsets.vertex;
+    // Keep the triangle intact when its leading vertex determines routing
+    // for all three emitted points. Detached point indices cannot carry that
+    // provenance. Leave face-dependent and converted polygons on their old paths.
+    const bool point_raster_index = regs.vs_output_control.vs_out_misc_enable &&
+                                    (regs.vs_output_control.use_vtx_viewport_idx ||
+                                     regs.vs_output_control.use_vtx_render_target_idx);
+    const bool intact_point_polygon =
+        point_face && point_raster_index && !face_passes && !tessellation && !has_geometry &&
+        !draw.viewport_transform && !depth_gated && !stencil_test_enable && !polygon.NeedsBias() &&
+        !strmout_buffer_mask &&
+        (ps.code.empty() || !regs.ps_input_ena.front_face_ena ||
+         !regs.ps_input_addr.front_face_ena) &&
+        (!indexed || !regs.enable_primitive_restart || native_strip_restart) &&
+        (regs.primitive_type == AmdGpu::PrimitiveType::TriangleList ||
+         regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip);
+    const bool point_cpu = point_face && !face_passes && !tessellation && !has_geometry &&
+                           !rectangle_points && !intact_point_polygon;
+
     const bool polygonal = regs.primitive_type == AmdGpu::PrimitiveType::TriangleList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip ||
@@ -1971,20 +2142,19 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                          contour || compact_adjacency || provoking_lines ||
                          (remap_provoking && polygonal) || wire_expand_conv ||
                          (depth_gated && !has_geometry && !tessellation) ||
-                         (indexed && regs.enable_primitive_restart && !native_strip_restart);
+                         (indexed && primitive_restart && !native_strip_restart);
     if (indirect && indirect->gpu) {
         if (convert || has_geometry || tessellation || strmout_buffer_mask || face_passes ||
             depth_gated || point_face || line_expand ||
-            (indexed && draw.index_swap != AmdGpu::IndexSwapMode::None) ||
-            regs.enable_primitive_restart || draw.rectangles || draw.clear_depth ||
-            draw.clear_stencil ||
+            (indexed && draw.index_swap != AmdGpu::IndexSwapMode::None) || primitive_restart ||
+            draw.rectangles || draw.clear_depth || draw.clear_stencil ||
             std::ranges::any_of(draw.color_clear_buffers, [](const auto& color) {
                 return color.info.fast_clear && color.cmask_base_address;
             }))
             throw GpuDrawFallback{};
         draw.indirect = indirect->gpu;
     }
-    if (convert && gpu_conversion && !indirect && !regs.enable_primitive_restart && !has_geometry &&
+    if (convert && gpu_conversion && !indirect && !primitive_restart && !has_geometry &&
         !tessellation && !face_passes && !depth_gated && !point_face && !point_cpu && !contour &&
         !wire_expand_conv && !line_expand && !strmout_buffer_mask && !draw.quad_expansion) {
         u32 mode{}, output{};
@@ -2066,7 +2236,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     if (!convert && gpu_conversion && !indirect && indexed &&
         draw.index_swap != AmdGpu::IndexSwapMode::None && !has_geometry && !tessellation &&
         !face_passes && !depth_gated && !line_expand && !strmout_buffer_mask &&
-        !regs.enable_primitive_restart && draw.count <= 4 * 1024 * 1024) {
+        !primitive_restart && draw.count <= 4 * 1024 * 1024) {
         const u32 bytes = draw.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
         const u32 unit = draw.index_swap == AmdGpu::IndexSwapMode::Swap16 ? 2 : 4;
         if (draw.index_address % bytes == 0 && (u64(draw.count) * bytes) % unit == 0) {
@@ -2093,9 +2263,8 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         u32 restart_index = regs.primitive_restart_index;
         if (restart_index == 0xffff || restart_index == UINT32_MAX)
             restart_index = draw.index_format == DXGI_FORMAT_R16_UINT ? 0xffff : UINT32_MAX;
-        const auto restart = indexed && regs.enable_primitive_restart
-                                 ? std::optional<u32>{UINT32_MAX}
-                                 : std::nullopt;
+        const auto restart =
+            indexed && primitive_restart ? std::optional<u32>{UINT32_MAX} : std::nullopt;
         if (restart)
             read_indices(indices);
         draw.converted_indices_are_ordinals = indexed;
@@ -2107,7 +2276,12 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             draw.face_masks = ConvertPolygonFaceMasks(regs.primitive_type, indices, restart);
         if (draw.flat_last && !has_geometry && !tessellation)
             draw.flat_vertices = ConvertPolygonFlatVertices(regs.primitive_type, indices, restart);
-        if (draw.quad_expansion) {
+        if (regs.primitive_type == AmdGpu::PrimitiveType::PatchPrimitive) {
+            draw.converted_indices = ConvertPatchPrimitiveIndices(
+                indices, regs.ls_hs_config.hs_input_control_points, restart);
+            draw.converted_indices_require_static_restart =
+                restart.has_value() && !draw.converted_indices.empty();
+        } else if (draw.quad_expansion) {
             const auto append_segment = [&](size_t first, size_t last) {
                 const size_t step = draw.quad_strip ? 2 : 4;
                 for (size_t i = first; i + 3 < last; i += step) {
@@ -2152,7 +2326,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                 draw.topology = D3D_PRIMITIVE_TOPOLOGY_LINELIST;
             else if (draw.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
                 draw.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            else
+            else if (draw.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)
                 draw.topology = D3D_PRIMITIVE_TOPOLOGY_POINTLIST;
         }
     }
@@ -2177,8 +2351,12 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     }
     draw.depth_gated = depth_gated;
     if (depth_gated && on_depth_fail)
-        for (u32 target = 0; target < 8; ++target)
-            draw.depth_fail_masks[target] = regs.color_target_mask.GetMask(target);
+        for (u32 target = 0; target < 8; ++target) {
+            const auto& color = regs.color_buffers[target];
+            if (color)
+                draw.depth_fail_masks[target] =
+                    regs.color_target_mask.GetMask(target) & AvailableColorMask(color);
+        }
     std::array<u32, 4> strmout_offsets{};
     std::array<u64, 4> strmout_capacities{};
     if (strmout_buffer_mask) {
@@ -2191,14 +2369,13 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             (regs.primitive_type == AmdGpu::PrimitiveType::TriangleList &&
              draw.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const bool no_index_expansion = !draw.expansion && draw.converted_indices.empty();
-        const u64 partitions = simple_list_topology && no_index_expansion &&
-                                       !regs.enable_primitive_restart && !tessellation
-                                   ? CommandRuntime::GsInvocations(draw.topology, draw.count)
-                                   : 0;
+        const u64 partitions =
+            simple_list_topology && no_index_expansion && !primitive_restart && !tessellation
+                ? CommandRuntime::GsInvocations(draw.topology, draw.count)
+                : 0;
         if (!CanCaptureStreamOutWithoutCrossInvocationOverwrite(
-                has_geometry, tessellation, regs.enable_primitive_restart != 0,
-                simple_list_topology, !no_index_expansion, partitions, draw.instances,
-                gs_info.num_invocations))
+                has_geometry, tessellation, primitive_restart != 0, simple_list_topology,
+                !no_index_expansion, partitions, draw.instances, gs_info.num_invocations))
             throw std::runtime_error(
                 "D3D12 guest stream-out currently requires one point/line/triangle-list GS "
                 "invocation per draw; ordered multi-invocation compaction is not implemented");
@@ -2356,12 +2533,13 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
                                   VAddr count_address, u16 vertex_sgpr, u16 instance_sgpr) {
     Core::MemoryManager::GuestCopyScope scope{&memory};
     const u32 bytes = indexed ? 20 : 16;
-    if (count > 4096 || (count > 1 && (stride < bytes || stride % 4)) ||
-        address > UINT64_MAX - offset)
+    if ((count > 1 && (stride < bytes || stride % 4)) || address > UINT64_MAX - offset)
         throw std::runtime_error("Invalid guest indirect draw range");
+    const u64 last = count ? u64(count - 1) * stride : 0;
+    if (count > IndirectBatchPolicy::MaxCommands && last + bytes > 16ULL * 1024 * 1024)
+        throw std::runtime_error("D3D12 large indirect draw exceeds the 16 MiB argument budget");
     if (count && !(address + offset & 3) && !(count_address & 3)) {
         const auto first = address + offset;
-        const u64 last = u64(count - 1) * stride;
         if (first > UINT64_MAX - last || first + last > UINT64_MAX - bytes)
             throw std::runtime_error("Guest indirect draw address overflow");
         const auto capacity = indexed ? liverpool.regs.max_index_size : 1u;
@@ -2384,9 +2562,15 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
                 DrawImpl(indexed, 0, draw);
                 return;
             } catch (const GpuDrawFallback&) {
+                if (count > IndirectBatchPolicy::MaxCommands)
+                    throw std::runtime_error(
+                        "D3D12 large indirect draw requires GPU-compatible state and backing");
             }
         }
     }
+    if (count > IndirectBatchPolicy::MaxCommands)
+        throw std::runtime_error(
+            "D3D12 large indirect draw requires a contiguous GPU-addressable argument range");
     if (count_address) {
         u32 actual;
         Read(count_address, {reinterpret_cast<u8*>(&actual), sizeof(actual)});
@@ -2395,8 +2579,8 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
     if (!count)
         return;
     const VAddr first = address + offset;
-    const u64 last = u64(count - 1) * stride;
-    if (first > UINT64_MAX - last || first + last > UINT64_MAX - (bytes - 1))
+    const u64 actual_last = u64(count - 1) * stride;
+    if (first > UINT64_MAX - actual_last || first + actual_last > UINT64_MAX - (bytes - 1))
         throw std::runtime_error("Guest indirect draw address overflow");
     std::vector<std::array<u32, 5>> arguments(count);
     for (u32 draw = 0; draw < count; ++draw)
@@ -2471,14 +2655,16 @@ struct RuntimeAccess {
 };
 } // namespace
 std::shared_ptr<void> Rasterizer::AcquireCpuAccess(VAddr address, u64 size, bool write) {
-    Core::MemoryManager::GuestCopyScope scope{&memory};
     auto guard = std::make_shared<RuntimeAccess>(runtime_mutex);
+    Core::MemoryManager::GuestCopyScope scope{&memory};
+    if (!memory.NeedsGpuSynchronization(address, size, write))
+        return guard;
     guard->access = runtime->AcquireCpuAccess(address, size, write);
     return guard;
 }
 std::shared_ptr<void> Rasterizer::AcquireMemoryMappingAccess() {
-    Core::MemoryManager::GuestCopyScope scope{&memory};
     auto guard = std::make_shared<RuntimeAccess>(runtime_mutex);
+    Core::MemoryManager::GuestCopyScope scope{&memory};
     guard->access = runtime->AcquireMemoryMappingAccess();
     return guard;
 }
@@ -2487,9 +2673,11 @@ void Rasterizer::MapMemory(VAddr address, u64 size) {
     runtime->Resources().MapMemory(address, size);
 }
 u64 Rasterizer::Flush() {
-    Core::MemoryManager::GuestCopyScope scope{&memory};
     u64 ticket{};
-    Execute([&] { ProfileSample(profile, "flush", 64, [&] { ticket = runtime->Flush(); }); });
+    Execute([&] {
+        Core::MemoryManager::GuestCopyScope scope{&memory};
+        ProfileSample(profile, "flush", 64, [&] { ticket = runtime->Flush(false); });
+    });
     return ticket;
 }
 bool Rasterizer::OcclusionCounter(u64& value, bool reset) {
@@ -2497,11 +2685,12 @@ bool Rasterizer::OcclusionCounter(u64& value, bool reset) {
     return true;
 }
 void Rasterizer::Finish() {
-    static_cast<void>(Flush());
+    Execute([&] {
+        Core::MemoryManager::GuestCopyScope scope{&memory};
+        ProfileSample(profile, "finish", 64, [&] { static_cast<void>(runtime->Flush(false)); });
+    });
 }
-void Rasterizer::CpSync() {
-    Finish();
-}
+void Rasterizer::CpSync() { Finish(); }
 void Rasterizer::RegisterMemory(VAddr address, u64 size) {
     std::scoped_lock lock{runtime_mutex};
     runtime->Resources().RegisterMemory(address, size);

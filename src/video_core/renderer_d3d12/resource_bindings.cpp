@@ -4,12 +4,14 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <winrt/base.h>
 #include "core/uwp/memory_pressure.h"
 #include "video_core/renderer_d3d12/attachment_feedback.h"
 #include "video_core/renderer_d3d12/image_buffer_alias.h"
 #include "video_core/renderer_d3d12/resource_bindings.h"
+#include "video_core/renderer_d3d12/format_views.h"
 #include "video_core/renderer_d3d12/sampler_filter_policy.h"
 
 namespace D3D12 {
@@ -60,25 +62,6 @@ UINT Component(AmdGpu::CompSwizzle component) {
     if (component == AmdGpu::CompSwizzle::One)
         return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
     throw std::runtime_error("Invalid guest texture component selector");
-}
-DXGI_FORMAT TypelessFormat(DXGI_FORMAT format) {
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R8G8B8A8_UINT:
-    case DXGI_FORMAT_R8G8B8A8_SINT:
-    case DXGI_FORMAT_R8G8B8A8_SNORM:
-        return DXGI_FORMAT_R8G8B8A8_TYPELESS;
-    case DXGI_FORMAT_R32_FLOAT:
-    case DXGI_FORMAT_R32_UINT:
-    case DXGI_FORMAT_R32_SINT:
-    case DXGI_FORMAT_D32_FLOAT:
-        return DXGI_FORMAT_R32_TYPELESS;
-    case DXGI_FORMAT_D16_UNORM:
-        return DXGI_FORMAT_R16_TYPELESS;
-    default:
-        return format;
-    }
 }
 } // namespace
 ResourceBindings::ResourceBindings(D3D12DeviceContext& context, ResourceCache& buffer_cache,
@@ -350,7 +333,7 @@ std::vector<ResourceCache::Range> ResourceBindings::CpuRanges(VAddr border_color
         }
     return ranges;
 }
-void ResourceBindings::PrepareImages() {
+void ResourceBindings::PrepareImages(const ImageCache::ImageMigration& migrate) {
     for (const auto& entry : entries) {
         if (entry.binding.kind != ResourceKind::Image)
             continue;
@@ -363,7 +346,7 @@ void ResourceBindings::PrepareImages() {
             type == AmdGpu::ImageType::Color1DArray || type == AmdGpu::ImageType::Color2DArray ||
             type == AmdGpu::ImageType::Color2DMsaaArray || type == AmdGpu::ImageType::Cube;
         const auto info = ShaderImageLayout(sharp, resource);
-        auto format = ConvertFormat(info.pixel_format);
+        auto format = ConvertImageFormat(info.pixel_format);
         const bool writable = entry.binding.type == D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         if (resource.is_depth)
             format = sharp.GetDataFmt() == AmdGpu::DataFormat::Format16 ? DXGI_FORMAT_R16_UNORM
@@ -373,25 +356,71 @@ void ResourceBindings::PrepareImages() {
         images.GetImage(info, TypelessFormat(format),
                         writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
                                  : D3D12_RESOURCE_FLAG_NONE,
-                        array ? 0 : sharp.base_array, array ? 0 : 1);
+                        array ? 0 : sharp.base_array, array ? 0 : 1, false, 15, false, false, false,
+                        false, migrate);
     }
 }
-void ResourceBindings::SnapshotAttachmentFeedback(std::span<ImageCache::Image*> attachments,
-                                                  std::span<const bool> attachment_writes,
-                                                  bool writes_only_first_layer,
-                                                  ID3D12GraphicsCommandList* commands) {
+bool ResourceBindings::PrepareAttachmentFeedback(std::span<ImageCache::Image*> attachments,
+                                                 std::span<const bool> attachment_writes,
+                                                 bool writes_only_first_layer,
+                                                 ImageCache::Image* depth_attachment,
+                                                 bool depth_writes,
+                                                 ID3D12GraphicsCommandList* commands) {
     constexpr u64 MaxSnapshotBytes = 32ULL * 1024 * 1024;
     if (attachment_writes.size() != attachments.size())
         throw std::runtime_error("D3D12 attachment feedback write-mask count is invalid");
-    feedback_resource_views.assign(entries.size(), nullptr);
+    feedback_resource_views.assign(entries.size(), FeedbackView{});
     feedback_snapshot_bytes = 0;
-    std::vector<ImageCache::Image*> source_targets(entries.size());
+    struct SnapshotView {
+        ImageCache::Image* target{};
+        u32 first_layer{};
+        u32 layers{};
+        bool array_view{};
+    };
+    std::vector<SnapshotView> source_targets(entries.size());
+    bool bound_readonly_depth{};
     const auto same_backing = [&](VAddr first, u64 first_size, VAddr second, u64 second_size) {
         if (first_size != second_size)
             return false;
         const auto a = buffers.Canonicalize(first, first_size);
         const auto b = buffers.Canonicalize(second, second_size);
         return a.address == b.address && a.physical == b.physical;
+    };
+    const auto first_layer_in_backing =
+        [&](const VideoCore::ImageInfo& info,
+            const VideoCore::ImageInfo& target) -> std::optional<u32> {
+        if (!info.guest_address || !target.guest_address || !info.guest_size ||
+            !target.guest_size || !info.resources.layers || !target.resources.layers)
+            return {};
+        if (target.resources.layers == info.resources.layers &&
+            info.mips_layout[0].size == target.mips_layout[0].size &&
+            same_backing(info.guest_address, info.guest_size, target.guest_address,
+                         target.guest_size))
+            return 0;
+        if (target.props.is_tiled || target.array_mode != AmdGpu::ArrayMode::ArrayLinearAligned ||
+            info.mips_layout[0].size != info.guest_size ||
+            target.mips_layout[0].size != target.guest_size ||
+            target.guest_size % target.resources.layers)
+            return {};
+        const u64 slice = target.guest_size / target.resources.layers;
+        if (info.guest_size != slice * info.resources.layers || info.guest_size > target.guest_size)
+            return {};
+        const auto offset_to_layer = [&](u64 offset) -> std::optional<u32> {
+            if (offset > target.guest_size - info.guest_size || offset % slice)
+                return {};
+            return u32(offset / slice);
+        };
+        if (info.guest_address >= target.guest_address) {
+            if (const auto same_virtual =
+                    offset_to_layer(info.guest_address - target.guest_address))
+                return same_virtual;
+        }
+        const auto target_backing = buffers.Canonicalize(target.guest_address, target.guest_size);
+        const auto texture_backing = buffers.Canonicalize(info.guest_address, info.guest_size);
+        if (!target_backing.physical || !texture_backing.physical ||
+            texture_backing.address < target_backing.address)
+            return {};
+        return offset_to_layer(texture_backing.address - target_backing.address);
     };
     for (u32 i = 0; i < entries.size(); ++i) {
         const auto& entry = entries[i];
@@ -415,7 +444,12 @@ void ResourceBindings::SnapshotAttachmentFeedback(std::span<ImageCache::Image*> 
             target = attachment;
             target_slot = slot;
         }
-        if (!target)
+        const bool reads_depth = depth_attachment && Aliases(depth_attachment->info.guest_address,
+                                                             depth_attachment->info.guest_size,
+                                                             info.guest_address, info.guest_size);
+        if (reads_depth && target)
+            throw std::runtime_error("D3D12 feedback overlaps both color and depth attachments");
+        if (!target && !reads_depth)
             continue;
         if (entry.binding.type != D3D12_DESCRIPTOR_RANGE_TYPE_SRV || resource.is_written ||
             resource.is_feedback || resource.is_atomic)
@@ -432,73 +466,236 @@ void ResourceBindings::SnapshotAttachmentFeedback(std::span<ImageCache::Image*> 
                                              : (view_type == AmdGpu::ImageType::Color2D ||
                                                 view_type == AmdGpu::ImageType::Color2DArray);
         const u32 view_layers = sharp.NumViewLayers(resource.is_array);
-        const bool supported_array_view =
-            array_view && AttachmentFeedback::IsSafeArrayReadRange(
-                              sharp.base_array, view_layers, info.resources.layers,
-                              attachment_writes[target_slot], writes_only_first_layer);
-        const bool supported_2d_view = !attachment_writes[target_slot] && !array_view &&
-                                       sharp.base_array == 0 &&
-                                       view_layers == info.resources.layers;
-        const bool supported_view =
-            supported_dimension && sharp.base_level == 0 &&
-            sharp.NumViewLevels(resource.is_array) == 1 &&
-            (supported_array_view || supported_2d_view) && sharp.NumSamples() == info.num_samples &&
-            resource.mip_fallback_mode == Shader::MipStorageFallbackMode::None;
+        if (reads_depth) {
+            const auto& depth = depth_attachment->info;
+            const auto& depth_mip = depth.mips_layout[0];
+            const auto& read_mip = info.mips_layout[0];
+            const auto desc = depth_attachment->Native()->GetDesc();
+            const bool matching_samples = info.num_samples == depth.num_samples &&
+                                          sharp.NumSamples() == depth.num_samples &&
+                                          desc.SampleDesc.Count == depth.num_samples &&
+                                          bool(depth_attachment->msaa) == multisampled;
+            const auto expected_format =
+                depth.num_bits == 16 ? vk::Format::eD16Unorm : vk::Format::eD32Sfloat;
+            const bool compatible =
+                resource.is_depth && info.props.is_depth && !info.props.has_stencil &&
+                !info.props.is_block && !info.props.is_volume && depth_attachment->has_depth &&
+                !depth_attachment->logic_op && matching_samples && supported_dimension &&
+                (!multisampled ||
+                 (depth_attachment->sample_positions.empty() && desc.SampleDesc.Quality == 0)) &&
+                (depth.num_bits == 16 || depth.num_bits == 32) && depth.num_bits == info.num_bits &&
+                info.pixel_format == expected_format &&
+                desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                desc.DepthOrArraySize == depth_attachment->native_layers && desc.MipLevels == 1 &&
+                !(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && sharp.base_level == 0 &&
+                sharp.NumViewLevels(resource.is_array) == 1 &&
+                resource.mip_fallback_mode == Shader::MipStorageFallbackMode::None &&
+                info.resources.levels == 1 && depth.resources.levels == 1 &&
+                info.size == depth.size && info.pitch == depth.pitch &&
+                info.props.is_tiled == depth.props.is_tiled &&
+                info.props.is_pow2 == depth.props.is_pow2 && info.tile_mode == depth.tile_mode &&
+                info.array_mode == depth.array_mode && info.bank_swizzle == depth.bank_swizzle &&
+                info.alt_tile == depth.alt_tile &&
+                info.micro_tiled_mips == depth.micro_tiled_mips && !read_mip.offset &&
+                !depth_mip.offset && read_mip.height == depth_mip.height &&
+                (read_mip.pitch == depth_mip.pitch ||
+                 (!depth.props.is_tiled && read_mip.pitch >= depth_mip.pitch &&
+                  u64(read_mip.pitch) * read_mip.height * depth.resources.layers *
+                          depth.num_samples * (depth.num_bits / 8) ==
+                      depth_mip.size));
+            const auto guest_first_layer =
+                compatible ? first_layer_in_backing(info, depth) : std::nullopt;
+            if (!guest_first_layer || u64(sharp.base_array) + view_layers > info.resources.layers ||
+                (!array_view && view_layers != 1))
+                throw std::runtime_error("D3D12 sampled depth feedback requires a contained "
+                                         "single-mip 2D depth view with matching sample layout");
+            const u32 first_layer = *guest_first_layer + sharp.base_array;
+            if (first_layer < depth_attachment->base_layer)
+                throw std::runtime_error("D3D12 sampled depth view starts outside the attachment");
+            const u32 local = first_layer - depth_attachment->base_layer;
+            if (!AttachmentFeedback::IsSafeArrayReadRange(
+                    local, view_layers, 0, depth_attachment->native_layers, false, false, 0))
+                throw std::runtime_error("D3D12 sampled depth view exceeds the attached slices");
+            if (depth_writes && (!writes_only_first_layer || local == 0))
+                throw std::runtime_error("D3D12 writable depth feedback requires a disjoint slice "
+                                         "and a known first-layer draw");
+
+            DXGI_FORMAT depth_srv{};
+            switch (desc.Format) {
+            case DXGI_FORMAT_R16_TYPELESS:
+                depth_srv = DXGI_FORMAT_R16_UNORM;
+                break;
+            case DXGI_FORMAT_R32_TYPELESS:
+                depth_srv = DXGI_FORMAT_R32_FLOAT;
+                break;
+            default:
+                depth_srv = PlanarDepthStencilViews(desc.Format).depth;
+                if (depth_srv == DXGI_FORMAT_UNKNOWN)
+                    throw std::runtime_error(
+                        "D3D12 depth attachment has no compatible sampled view");
+                break;
+            }
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{depth_srv};
+            winrt::check_hresult(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                      &support, sizeof(support)));
+            const auto read_support = multisampled ? D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+                                                   : D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                                                         D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+            if (!(support.Support1 & read_support))
+                throw std::runtime_error("D3D12 cannot read the attached depth view");
+            feedback_resource_views[i].format = depth_srv;
+            if (depth_writes || (!array_view && depth_attachment->native_layers != 1)) {
+                source_targets[i] = {depth_attachment, local, view_layers, array_view};
+            } else {
+                feedback_resource_views[i].resource = depth_attachment->Native();
+                feedback_resource_views[i].first_layer = local;
+                bound_readonly_depth = true;
+            }
+            continue;
+        }
+        const auto& color = target->info;
+        const auto& texture_mip = info.mips_layout[0];
+        const auto& target_mip = color.mips_layout[0];
         const bool matching_layout =
             !resource.is_depth && !info.props.is_depth && !info.props.is_block &&
-            !info.props.is_volume && !target->info.props.is_depth && !target->info.props.is_block &&
-            !target->info.props.is_volume && !target->has_stencil && !target->logic_op &&
-            target->base_layer == 0 && target->native_layers == target->info.resources.layers &&
-            target->info.resources.levels == 1 && info.resources.levels == 1 &&
-            target->info.resources.layers == info.resources.layers &&
-            target->info.num_samples == info.num_samples &&
-            info.pixel_format == target->info.pixel_format &&
-            info.guest_size == target->info.guest_size &&
-            info.size.width == target->info.size.width &&
-            info.size.height == target->info.size.height && info.pitch == target->info.pitch &&
-            info.num_bits == target->info.num_bits && info.tile_mode == target->info.tile_mode &&
-            info.bank_swizzle == target->info.bank_swizzle &&
-            info.alt_tile == target->info.alt_tile;
-        if (!supported_view || !matching_layout ||
-            !same_backing(info.guest_address, info.guest_size, target->info.guest_address,
-                          target->info.guest_size))
+            !info.props.is_volume && !color.props.is_depth && !color.props.is_block &&
+            !color.props.is_volume && !target->has_stencil && !target->logic_op &&
+            color.resources.levels == 1 && info.resources.levels == 1 && color.resources.layers &&
+            info.resources.layers && !texture_mip.offset && !target_mip.offset &&
+            texture_mip.pitch == target_mip.pitch && texture_mip.height == target_mip.height &&
+            color.num_samples == info.num_samples && MatchesColorEncoding(color, info) &&
+            info.size == color.size && info.pitch == color.pitch &&
+            info.num_bits == color.num_bits && info.tile_mode == color.tile_mode &&
+            info.props.is_tiled == color.props.is_tiled && info.array_mode == color.array_mode &&
+            info.props.is_pow2 == color.props.is_pow2 &&
+            info.micro_tiled_mips == color.micro_tiled_mips &&
+            info.bank_swizzle == color.bank_swizzle && info.alt_tile == color.alt_tile;
+        const bool supported_view =
+            supported_dimension && sharp.base_level == 0 &&
+            sharp.NumViewLevels(resource.is_array) == 1 && sharp.NumSamples() == info.num_samples &&
+            (array_view || view_layers == 1) &&
+            resource.mip_fallback_mode == Shader::MipStorageFallbackMode::None;
+
+        // A linear texture sharp can start at an interior layer of the target.
+        // Tiled offsets may change bank/swizzle addressing, so only exact tiled
+        // backing is accepted here.
+        const auto guest_first_layer =
+            matching_layout ? first_layer_in_backing(info, color) : std::nullopt;
+        if (!supported_view || !guest_first_layer ||
+            u64(sharp.base_array) + view_layers > info.resources.layers)
             throw std::runtime_error(
-                "D3D12 attachment feedback requires a contained single-mip 2D color view; "
-                "writable targets need a disjoint array slice and a proven first-layer draw");
-        source_targets[i] = target;
+                "D3D12 attachment feedback requires a contained single-mip 2D color view");
+        const u32 first_target_layer = *guest_first_layer + sharp.base_array;
+        if (first_target_layer < target->base_layer)
+            throw std::runtime_error("D3D12 attachment feedback view starts outside the target");
+        const u32 local_first_layer = first_target_layer - target->base_layer;
+        if (!AttachmentFeedback::IsSafeArrayReadRange(
+                local_first_layer, view_layers, 0, target->native_layers,
+                attachment_writes[target_slot], writes_only_first_layer, 0))
+            throw std::runtime_error(
+                "D3D12 writable attachment feedback requires a disjoint slice and a known "
+                "first-layer draw");
+        const auto color_view = ConvertImageFormat(info.pixel_format);
+        const auto native_format = target->Native()->GetDesc().Format;
+        if (!CompatibleTypelessView(native_format, color_view))
+            throw std::runtime_error("D3D12 attachment feedback has an incompatible color SRV");
+        // Check every shader view even when several views will share one copy.
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{color_view};
+        winrt::check_hresult(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                  &support, sizeof(support)));
+        const auto read_support =
+            multisampled ? D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+                         : D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+        if (!(support.Support1 & read_support))
+            throw std::runtime_error("D3D12 cannot read the attachment feedback color view");
+        feedback_resource_views[i].format = color_view;
+        source_targets[i] = {target, local_first_layer, view_layers, array_view};
     }
 
-    std::map<ImageCache::Image*, ID3D12Resource*> snapshots;
+    // Use separate windows for separated layer ranges. Merging the min/max of
+    // all views can copy a large unused gap and exhaust the snapshot budget.
+    using LayerWindow = std::pair<u32, u32>; // first layer, end (exclusive)
+    std::map<ImageCache::Image*, std::vector<LayerWindow>> array_windows;
+    for (const auto& view : source_targets) {
+        if (view.target && view.array_view)
+            array_windows[view.target].emplace_back(view.first_layer,
+                                                    view.first_layer + view.layers);
+    }
+    for (auto& entry : array_windows) {
+        auto& windows = entry.second;
+        std::ranges::sort(windows);
+        size_t merged{};
+        for (const auto window : windows) {
+            if (merged && window.first <= windows[merged - 1].second)
+                windows[merged - 1].second = std::max(windows[merged - 1].second, window.second);
+            else
+                windows[merged++] = window;
+        }
+        windows.resize(merged);
+    }
+
+    std::map<ImageCache::Image*, std::map<std::pair<u32, u32>, ID3D12Resource*>> snapshots;
     u64 snapshot_bytes{};
     for (u32 i = 0; i < source_targets.size(); ++i) {
-        auto* target = source_targets[i];
+        const auto& view = source_targets[i];
+        auto* target = view.target;
         if (!target)
             continue;
-        if (const auto found = snapshots.find(target); found != snapshots.end()) {
-            feedback_resource_views[i] = found->second;
+        u32 first_layer = view.first_layer;
+        u32 layers = view.layers;
+        if (view.array_view) {
+            const auto& windows = array_windows.at(target);
+            const auto window = std::ranges::find_if(windows, [&](const LayerWindow& range) {
+                return range.first <= view.first_layer &&
+                       view.first_layer + view.layers <= range.second;
+            });
+            if (window == windows.end())
+                throw std::runtime_error("D3D12 attachment feedback snapshot window is missing");
+            first_layer = window->first;
+            layers = window->second - window->first;
+        }
+        feedback_resource_views[i].first_layer = view.first_layer - first_layer;
+        auto& target_snapshots = snapshots[target];
+        const auto key = std::pair{first_layer, layers};
+        if (const auto found = target_snapshots.find(key); found != target_snapshots.end()) {
+            feedback_resource_views[i].resource = found->second;
             continue;
         }
         auto description = target->Native()->GetDesc();
+        const bool depth_copy = target == depth_attachment;
+        const auto attachment_format = depth_copy && target->has_stencil
+                                           ? target->dsv_format
+                                           : ConvertImageFormat(target->info.pixel_format);
         if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
             description.DepthOrArraySize != target->native_layers || description.MipLevels != 1 ||
             description.SampleDesc.Count != target->info.num_samples ||
-            description.Format != ConvertFormat(target->info.pixel_format))
+            (depth_copy ? !(description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+                        : !CompatibleTypelessView(description.Format, attachment_format)))
             throw std::runtime_error(
                 "D3D12 attachment feedback target has an unsupported native resource shape");
         if (description.SampleDesc.Count > 1) {
-            D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support{description.Format};
-            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{description.Format,
+            // Load support was checked per shader view. Quality belongs to the
+            // attachment format, which need not be the same as any sampled view.
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{attachment_format,
                                                                   description.SampleDesc.Count};
             if (FAILED(device.Device()->CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT, &format_support, sizeof(format_support))) ||
-                !(format_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) ||
-                FAILED(device.Device()->CheckFeatureSupport(
                     D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality))) ||
                 description.SampleDesc.Quality >= quality.NumQualityLevels)
                 throw std::runtime_error(
-                    "D3D12 attachment feedback format lacks the required multisample shader load");
+                    "D3D12 attachment feedback source lacks the required multisample quality");
         }
-        description.Flags = D3D12_RESOURCE_FLAG_NONE;
+        // Allocate only the needed window and express each SRV relative to it.
+        // A non-array read always gets a single-layer snapshot.
+        description.DepthOrArraySize = static_cast<UINT16>(layers);
+        // Keep the depth/stencil layout and planar indexing on depth copies.
+        // MSAA color textures still need RT capability even in a sampled clone.
+        if (depth_copy) {
+            description.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        } else {
+            description.Flags = description.SampleDesc.Count > 1
+                                    ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                                    : D3D12_RESOURCE_FLAG_NONE;
+        }
         const auto allocation = device.Device()->GetResourceAllocationInfo(0, 1, &description);
         if (allocation.SizeInBytes == UINT64_MAX ||
             allocation.SizeInBytes > MaxSnapshotBytes - snapshot_bytes)
@@ -514,9 +711,28 @@ void ResourceBindings::SnapshotAttachmentFeedback(std::span<ImageCache::Image*> 
                 &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                 IID_PPV_ARGS(&snapshot));
         }));
-        images.Barrier(*target, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        commands->CopyResource(snapshot.Get(), target->Native());
-        images.Barrier(*target, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto old_depth_state = target->state;
+        const auto source_barrier = [&](D3D12_RESOURCE_STATES state) {
+            if (depth_copy && target->has_stencil) {
+                images.BarrierDepthStencilPlanes(*target, commands, state, target->stencil_state);
+            } else {
+                images.Barrier(*target, commands, state);
+            }
+        };
+        source_barrier(D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+        source.pResource = target->Native();
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        destination.pResource = snapshot.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        for (u32 layer = 0; layer < layers; ++layer) {
+            source.SubresourceIndex = first_layer + layer;
+            destination.SubresourceIndex = layer;
+            // Mip and plane are zero. Copy all samples in the selected layer,
+            // but only the depth plane of a combined depth/stencil resource.
+            commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+        }
+        source_barrier(depth_copy ? old_depth_state : D3D12_RESOURCE_STATE_RENDER_TARGET);
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {snapshot.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -524,10 +740,11 @@ void ResourceBindings::SnapshotAttachmentFeedback(std::span<ImageCache::Image*> 
                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
         commands->ResourceBarrier(1, &barrier);
-        snapshots.emplace(target, snapshot.Get());
-        feedback_resource_views[i] = snapshot.Get();
+        target_snapshots.emplace(key, snapshot.Get());
+        feedback_resource_views[i].resource = snapshot.Get();
     }
     feedback_snapshot_bytes = snapshot_bytes;
+    return bound_readonly_depth;
 }
 void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushData& push,
                               std::span<const float, 24> clip_planes, VAddr border_colors,
@@ -816,13 +1033,21 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
             if (multisampled && (writable || sharp.NumSamples() == 1))
                 throw std::runtime_error(
                     "D3D12 multisample images require read-only views and at least two samples");
-            DXGI_FORMAT format = ConvertFormat(ShaderImageLayout(sharp, resource).pixel_format);
+            const auto image_info = ShaderImageLayout(sharp, resource);
+            if (writable && IsExpandedSrgbFormat(image_info.pixel_format))
+                throw std::runtime_error(
+                    "D3D12 expanded R8/RG8 sRGB images do not support typed UAV storage");
+            DXGI_FORMAT format = ConvertImageFormat(image_info.pixel_format);
             if (resource.is_depth)
                 format = sharp.GetDataFmt() == AmdGpu::DataFormat::Format16 ? DXGI_FORMAT_R16_UNORM
                                                                             : DXGI_FORMAT_R32_FLOAT;
             if (writable && format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
                 format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            if (resource.is_feedback) {
+            if (writable && IsPackedFloatStorage(format)) {
+                if (!SupportsPackedFloatStorage(device.Device(), format, volume,
+                                                resource.is_feedback))
+                    throw std::runtime_error("D3D12 device lacks the packed-float UAV access");
+            } else if (resource.is_feedback) {
                 D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
                 winrt::check_hresult(device.Device()->CheckFeatureSupport(
                     D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
@@ -831,8 +1056,8 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                         "D3D12 image feedback requires typed UAV load support");
             }
             ImageCache::Image* image{};
+            const auto& feedback = feedback_resource_views[i];
             if (sharp) {
-                const auto image_info = ShaderImageLayout(sharp, resource);
                 const BoundImage::BackingRanges image_ranges{
                     image_info.guest_address, image_info.guest_size, image_info.stencil_addr,
                     image_info.stencil_size};
@@ -851,40 +1076,35 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                         throw std::runtime_error(
                             "D3D12 simultaneous image/buffer aliases require coherent views");
                 }
-                image = &images.GetImage(image_info, TypelessFormat(format),
-                                         writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
-                                                  : D3D12_RESOURCE_FLAG_NONE,
-                                         array ? 0 : sharp.base_array, array ? 0 : 1);
+                if (!feedback.resource) {
+                    image = &images.GetImage(image_info, TypelessFormat(format),
+                                             writable ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                                                      : D3D12_RESOURCE_FLAG_NONE,
+                                             array ? 0 : sharp.base_array, array ? 0 : 1);
+                }
                 for (const auto& bound : bound_images)
                     if (image_ranges_overlap(image_ranges, bound.ranges) && bound.image != image &&
                         (writable || bound.writable))
                         throw std::runtime_error(
                             "D3D12 overlapping texture layouts require shared image views");
                 bound_images.push_back({image_ranges, writable, image});
-                if (!feedback_resource_views[i] &&
-                    std::ranges::find(uploaded_images, image) == uploaded_images.end()) {
+                if (image && std::ranges::find(uploaded_images, image) == uploaded_images.end()) {
                     images.Upload(*image, commands);
                     uploaded_images.push_back(image);
                 }
-                if (resource.is_depth && !writable && image->has_stencil) {
-                    switch (image->dsv_format) {
-                    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-                        format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-                        break;
-                    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-                        format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-                        break;
-                    default:
+                if (image && resource.is_depth && !writable && image->has_stencil) {
+                    format = PlanarDepthStencilViews(image->dsv_format).depth;
+                    if (format == DXGI_FORMAT_UNKNOWN)
                         throw std::runtime_error(
                             "D3D12 depth/stencil image has no compatible sampled view format");
-                    }
                 }
-                if (!feedback_resource_views[i])
+                if (image) {
                     images.Barrier(*image, commands,
                                    writable ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
                                             : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                image->written |= resource.is_written;
+                    image->written |= resource.is_written;
+                }
             }
             const u32 mip =
                 sharp.base_level +
@@ -895,6 +1115,8 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                      : 0);
             if (mip >= sharp.NumLevels() || sharp.base_array >= sharp.NumLayers())
                 throw std::runtime_error("Guest image view range exceeds image allocation");
+            const u32 first_array_layer =
+                feedback.resource ? feedback.first_layer : sharp.base_array;
             if (writable) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC descriptor{};
                 descriptor.Format = format;
@@ -913,7 +1135,8 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                                                            resources.Cpu(entry.heap_index));
             } else {
                 D3D12_SHADER_RESOURCE_VIEW_DESC descriptor{};
-                descriptor.Format = format;
+                descriptor.Format =
+                    feedback.format != DXGI_FORMAT_UNKNOWN ? feedback.format : format;
                 descriptor.ViewDimension = multisampled
                                                ? (array ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
                                                         : D3D12_SRV_DIMENSION_TEXTURE2DMS)
@@ -921,12 +1144,31 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                                            : array  ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY
                                                     : D3D12_SRV_DIMENSION_TEXTURE2D;
                 const auto mapping = sharp.DstSelect();
-                const std::array<UINT, 4> components{Component(mapping.r), Component(mapping.g),
-                                                     Component(mapping.b), Component(mapping.a)};
+                const auto map_guest_component = [&](AmdGpu::CompSwizzle component) {
+                    if (!IsExpandedSrgbFormat(image_info.pixel_format))
+                        return component;
+                    switch (component) {
+                    case AmdGpu::CompSwizzle::Green:
+                        return image_info.pixel_format == vk::Format::eR8Srgb
+                                   ? AmdGpu::CompSwizzle::Zero
+                                   : AmdGpu::CompSwizzle::Green;
+                    case AmdGpu::CompSwizzle::Blue:
+                        return AmdGpu::CompSwizzle::Zero;
+                    case AmdGpu::CompSwizzle::Alpha:
+                        return AmdGpu::CompSwizzle::One;
+                    default:
+                        return component;
+                    }
+                };
+                const std::array<UINT, 4> components{Component(map_guest_component(mapping.r)),
+                                                     Component(map_guest_component(mapping.g)),
+                                                     Component(map_guest_component(mapping.b)),
+                                                     Component(map_guest_component(mapping.a))};
                 descriptor.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
                     components[0], components[1], components[2], components[3]);
+                const u32 first_layer = feedback.resource ? feedback.first_layer : sharp.base_array;
                 if (multisampled && array)
-                    descriptor.Texture2DMSArray = {sharp.base_array,
+                    descriptor.Texture2DMSArray = {first_layer,
                                                    sharp.NumViewLayers(resource.is_array)};
                 else if (multisampled)
                     descriptor.Texture2DMS.UnusedField_NothingToDefine = 0;
@@ -934,16 +1176,14 @@ void ResourceBindings::Upload(ID3D12GraphicsCommandList* commands, Shader::PushD
                     descriptor.Texture3D = {mip, sharp.NumViewLevels(resource.is_array),
                                             float(sharp.min_lod) / 256};
                 else if (array)
-                    descriptor.Texture2DArray = {mip,
-                                                 sharp.NumViewLevels(resource.is_array),
-                                                 sharp.base_array,
-                                                 sharp.NumViewLayers(resource.is_array),
-                                                 0,
-                                                 float(sharp.min_lod) / 256};
+                    descriptor.Texture2DArray = {
+                        mip,         sharp.NumViewLevels(resource.is_array),
+                        first_layer, sharp.NumViewLayers(resource.is_array),
+                        0,           float(sharp.min_lod) / 256};
                 else
                     descriptor.Texture2D = {mip, sharp.NumViewLevels(resource.is_array), 0,
                                             float(sharp.min_lod) / 256};
-                ID3D12Resource* resource_view = feedback_resource_views[i];
+                ID3D12Resource* resource_view = feedback.resource;
                 if (!resource_view && image)
                     resource_view = image->Native();
                 device.Device()->CreateShaderResourceView(resource_view, &descriptor,

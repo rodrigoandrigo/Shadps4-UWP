@@ -10,12 +10,8 @@
 #include "video_core/texture_cache/tile.h"
 namespace VideoCore {
 namespace {
-constexpr u32 _BIT(u32 value, u32 bit) {
-    return (value >> bit) & 1;
-}
-constexpr u32 BITS_TO_BYTES(u32 value) {
-    return (value + 7) / 8;
-}
+constexpr u32 _BIT(u32 value, u32 bit) { return (value >> bit) & 1; }
+constexpr u32 BITS_TO_BYTES(u32 value) { return (value + 7) / 8; }
 static constexpr u32 ADDR_SURF_DISPLAY_MICRO_TILING = 0;
 static constexpr u32 ADDR_SURF_THIN_MICRO_TILING = 1;
 static constexpr u32 ADDR_SURF_DEPTH_MICRO_TILING = 2;
@@ -42,8 +38,7 @@ static constexpr u32 ADDR_SURF_P2 = 0;
 static constexpr u32 ADDR_SURF_P8_32x32_8x16 = 10;
 static constexpr u32 ADDR_SURF_P8_32x32_16x16 = 12;
 
-template <u32 BITS_PER_PIXEL>
-struct TileAddress {
+template <u32 BITS_PER_PIXEL> struct TileAddress {
     u32 NUM_SAMPLES, MICRO_TILE_MODE, MICRO_TILE_THICKNESS, ARRAY_MODE, PIPE_CONFIG;
     u32 BANK_WIDTH{1}, BANK_HEIGHT{1}, NUM_BANKS{1}, NUM_BANK_BITS{}, TILE_SPLIT_BYTES{1},
         MACRO_TILE_ASPECT{1};
@@ -432,18 +427,16 @@ void Convert(std::span<const u8> source, std::span<u8> destination, const ImageI
         }
     }
 }
-template <u32 Bits>
-std::vector<u32> BuildAddresses(const ImageInfo& info) {
+template <u32 Bits> std::vector<u32> BuildAddresses(const ImageInfo& info) {
     TileAddress<Bits> address{info};
     constexpr u32 block = Bits / 8;
     std::vector<u32> offsets(info.guest_size / block, UINT32_MAX);
     u32 index{};
     for (u32 mip = 0; mip < info.resources.levels; ++mip) {
         const auto& layout = info.mips_layout[mip];
-        const u32 pitch_blocks =
-            std::max<u32>(u32(layout.pitch) >> (info.props.is_block ? 2u : 0u), 1u);
+        const u32 pitch_blocks = info.props.is_block ? (u32(layout.pitch) + 3) / 4 : layout.pitch;
         const u32 height_blocks =
-            std::max<u32>(u32(layout.height) >> (info.props.is_block ? 2u : 0u), 1u);
+            info.props.is_block ? (u32(layout.height) + 3) / 4 : layout.height;
         if (!pitch_blocks || !height_blocks || layout.size % block)
             throw std::runtime_error("Invalid image address table layout");
         const bool macro =
@@ -468,9 +461,51 @@ std::vector<u32> BuildAddresses(const ImageInfo& info) {
 }
 } // namespace
 
+bool SupportsTiledRgb96(const ImageInfo& info) {
+    if (!info.props.is_tiled || info.num_bits != 96 || info.num_samples != 1 ||
+        info.props.is_depth || info.props.has_stencil || info.props.is_block || !info.size.width ||
+        !info.size.height || !info.size.depth || info.size.depth > 2048 ||
+        (info.props.is_volume ? info.resources.layers != 1 : info.size.depth != 1) ||
+        !info.resources.layers || !info.resources.levels || info.resources.levels > MAX_MIPS ||
+        !info.guest_size || info.guest_size > 64 * 1024 * 1024 ||
+        info.tile_mode != AmdGpu::TileMode::Thin1DThin ||
+        info.array_mode != AmdGpu::ArrayMode::Array1DTiledThin1 || info.bank_swizzle ||
+        info.micro_tiled_mips)
+        return false;
+
+    u64 next{};
+    for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+        const auto& layout = info.mips_layout[mip];
+        const u32 depth = std::max(info.size.depth >> mip, 1u);
+        const u32 padded_depth = info.props.is_pow2 ? std::bit_ceil(depth) : depth;
+        const u64 bytes =
+            u64(layout.pitch) * layout.height * padded_depth * info.resources.layers * 12;
+        if (layout.pitch < std::max(info.size.width >> mip, 1u) ||
+            layout.height < std::max(info.size.height >> mip, 1u) || layout.pitch % 8 ||
+            layout.height % 8 || layout.offset != next || layout.size != bytes ||
+            bytes > info.guest_size - next)
+            return false;
+        next += bytes;
+    }
+    return next == info.guest_size;
+}
+
+bool SupportsRgb96Tiling(const ImageInfo& info) {
+    if (info.num_bits != 96 || !info.props.is_tiled)
+        return true;
+    if (info.array_mode != AmdGpu::ArrayMode::Array1DTiledThin1 ||
+        AmdGpu::GetArrayMode(info.tile_mode) != info.array_mode ||
+        !std::has_single_bit(info.num_samples) || info.num_samples > 16 || !info.resources.levels ||
+        info.resources.levels > MAX_MIPS)
+        return false;
+    const auto micro_tile_mode = AmdGpu::GetMicroTileMode(info.tile_mode);
+    return micro_tile_mode == AmdGpu::MicroTileMode::Thin ||
+           micro_tile_mode == AmdGpu::MicroTileMode::Depth;
+}
+
 std::vector<u32> BuildImageAddressTable(const ImageInfo& info) {
-    if (info.num_bits == 96 && info.props.is_tiled)
-        throw std::runtime_error("RGB96 guest images require linear tiling");
+    if (!SupportsRgb96Tiling(info))
+        throw std::runtime_error("RGB96 tiled images require thin/depth 1D micro-tiling");
     if (!std::has_single_bit(info.num_samples) || info.num_samples > 16 || !info.resources.levels ||
         info.resources.levels > MAX_MIPS || info.guest_size > 16 * 1024 * 1024)
         throw std::runtime_error("Unsupported shared image address table allocation");
@@ -496,8 +531,8 @@ std::vector<u32> BuildImageAddressTable(const ImageInfo& info) {
 
 void ConvertTiling(std::span<const u8> source, std::span<u8> destination, const ImageInfo& info,
                    bool encode) {
-    if (info.num_bits == 96 && info.props.is_tiled)
-        throw std::runtime_error("RGB96 guest images require linear tiling");
+    if (!SupportsRgb96Tiling(info))
+        throw std::runtime_error("RGB96 tiled images require thin/depth 1D micro-tiling");
     if (!std::has_single_bit(info.num_samples) || info.num_samples > 16 ||
         info.resources.levels > MAX_MIPS || info.guest_size > source.size() ||
         info.guest_size > destination.size())

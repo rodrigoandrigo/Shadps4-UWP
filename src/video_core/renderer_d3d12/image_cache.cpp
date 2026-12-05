@@ -1,101 +1,679 @@
 #include "core/uwp/memory_pressure.h"
 #include "video_core/renderer_d3d12/image_cache.h"
 
-#include <algorithm>
-#include <bit>
-#include <cstring>
-#include <stdexcept>
-#include <fmt/format.h>
-#include <winrt/base.h>
 #include "video_core/amdgpu/resource.h"
-#include "video_core/renderer_d3d12/profile.h"
+#include "video_core/renderer_d3d12/depth_image_format.h"
+#include "video_core/renderer_d3d12/expanded_srgb_image_format.h"
+#include "video_core/renderer_d3d12/expanded_srgb_image_policy.h"
+#include "video_core/renderer_d3d12/format_views.h"
+#include "video_core/renderer_d3d12/image_copy_format_policy.h"
 #include "video_core/renderer_d3d12/logic_op_format.h"
+#include "video_core/renderer_d3d12/packed_image_capabilities.h"
+#include "video_core/renderer_d3d12/packed_image_format.h"
+#include "video_core/renderer_d3d12/profile.h"
+#include "video_core/renderer_d3d12/resolve_region_policy.h"
+#include "video_core/renderer_d3d12/rgb96_image_format.h"
 #include "video_core/renderer_d3d12/shader_cache.h"
 #include "video_core/texture_cache/cpu_tiling.h"
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <fmt/format.h>
+#include <limits>
+#include <winrt/base.h>
 
 namespace D3D12 {
 namespace {
-bool CompatibleTypelessView(DXGI_FORMAT resource, DXGI_FORMAT view) {
-    if (resource == view)
+
+bool CompatibleImageViews(DXGI_FORMAT resource, DXGI_FORMAT first, DXGI_FORMAT second) {
+    return CompatibleTypelessView(resource, first) && CompatibleTypelessView(resource, second);
+}
+
+bool MatchesColorDepthAlias(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b,
+                            DXGI_FORMAT resource_format) {
+    if (a.props.is_depth == b.props.is_depth || a.guest_address != b.guest_address ||
+        a.guest_size != b.guest_size || a.num_samples != 1 || b.num_samples != 1 ||
+        a.type != AmdGpu::ImageType::Color2D || b.type != AmdGpu::ImageType::Color2D ||
+        a.size != b.size || a.pitch != b.pitch || a.num_bits != b.num_bits ||
+        a.props.is_tiled != b.props.is_tiled || a.props.is_pow2 != b.props.is_pow2 ||
+        a.tile_mode != b.tile_mode || a.array_mode != b.array_mode || a.alt_tile != b.alt_tile ||
+        a.bank_swizzle != b.bank_swizzle || a.micro_tiled_mips != b.micro_tiled_mips ||
+        a.resources.levels != 1 || b.resources.levels != 1 ||
+        a.resources.layers != b.resources.layers)
+        return false;
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        return !info.props.has_stencil && !info.stencil_addr && !info.stencil_size &&
+               !info.props.is_block && !info.props.is_volume && info.size.depth == 1 &&
+               !info.meta_info.htile_addr && !info.meta_info.cmask_addr &&
+               !info.meta_info.fmask_addr;
+    };
+    if (!plain(a) || !plain(b))
+        return false;
+    const auto& depth = a.props.is_depth ? a : b;
+    const auto& color = a.props.is_depth ? b : a;
+    const bool supported = (resource_format == DXGI_FORMAT_R16_TYPELESS && depth.num_bits == 16 &&
+                            depth.pixel_format == vk::Format::eD16Unorm &&
+                            color.pixel_format == vk::Format::eR16Unorm) ||
+                           (resource_format == DXGI_FORMAT_R32_TYPELESS && depth.num_bits == 32 &&
+                            depth.pixel_format == vk::Format::eD32Sfloat &&
+                            color.pixel_format == vk::Format::eR32Sfloat);
+    if (!supported)
+        return false;
+    const auto& da = depth.mips_layout[0];
+    const auto& ca = color.mips_layout[0];
+    if (da.offset || ca.offset || da.size != a.guest_size || ca.size != a.guest_size ||
+        da.pitch != ca.pitch || da.height != ca.height)
+        return false;
+    if (!depth.props.is_tiled) {
+        // DepthTransferLayout may correct an unaligned register pitch. Only
+        // reuse if both declared layouts already match the actual row layout.
+        const auto [pitch, height, slice_bytes] =
+            VideoCore::ImageSizeLinearAligned(depth.pitch, depth.size.height, depth.num_bits, 1);
+        if (pitch != da.pitch || height != da.height ||
+            slice_bytes * depth.resources.layers != da.size)
+            return false;
+    }
+    return true;
+}
+
+bool MatchesColorMsaaDepthLayout(const VideoCore::ImageInfo& color,
+                                 const VideoCore::ImageInfo& depth) {
+    if (color.props.is_depth || !depth.props.is_depth || color.num_samples != 1 ||
+        depth.pixel_format != vk::Format::eD16Unorm || depth.num_bits != 16 ||
+        color.size != depth.size || color.size.depth != 1 || color.pitch != depth.pitch ||
+        color.resources.layers != depth.resources.layers || color.guest_size != depth.guest_size)
+        return false;
+    const bool matching_channels =
+        (depth.num_samples == 2 && color.pixel_format == vk::Format::eR16G16Unorm) ||
+        (depth.num_samples == 4 && color.pixel_format == vk::Format::eR16G16B16A16Unorm);
+    if (!matching_channels || color.num_bits != 16 * depth.num_samples)
+        return false;
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        return info.type == AmdGpu::ImageType::Color2D && info.props.is_tiled &&
+               !info.props.is_pow2 && !info.props.is_block && !info.props.is_volume &&
+               !info.props.has_stencil && !info.stencil_addr && !info.stencil_size &&
+               !info.meta_info.cmask_addr && !info.meta_info.fmask_addr &&
+               !info.meta_info.htile_addr && !info.alt_tile && !info.bank_swizzle &&
+               !info.micro_tiled_mips && info.resources.levels == 1 &&
+               info.array_mode == AmdGpu::ArrayMode::Array1DTiledThin1;
+    };
+    if (!plain(color) || !plain(depth) || color.tile_mode != AmdGpu::TileMode::Thin1DThin ||
+        depth.tile_mode != AmdGpu::TileMode::Depth1DThin)
+        return false;
+    // Same thin Morton index and stride: consecutive color channels are
+    // consecutive depth samples. Linear and macro layouts are not equivalent.
+    const auto& a = color.mips_layout[0];
+    const auto& b = depth.mips_layout[0];
+    return !a.offset && !b.offset && a.pitch == b.pitch && a.height == b.height &&
+           a.pitch >= color.size.width && a.height >= color.size.height && a.pitch % 8 == 0 &&
+           a.height % 8 == 0 && a.size == color.guest_size && b.size == depth.guest_size &&
+           u64(a.pitch) * a.height * color.resources.layers * (color.num_bits / 8) == a.size;
+}
+
+bool MatchesDepthStencilStorage(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    if (!a.props.is_depth || !b.props.is_depth || a.props.has_stencil != b.props.has_stencil ||
+        a.props.is_volume || b.props.is_volume || a.props.is_block || b.props.is_block ||
+        a.props.is_tiled != b.props.is_tiled || a.props.is_pow2 != b.props.is_pow2 ||
+        !a.num_samples || a.num_samples != b.num_samples || a.pixel_format != b.pixel_format ||
+        (a.num_bits != 16 && a.num_bits != 32) || a.num_bits != b.num_bits || a.size != b.size ||
+        a.type != b.type || a.pitch != b.pitch || a.tile_mode != b.tile_mode ||
+        a.array_mode != b.array_mode || a.alt_tile != b.alt_tile ||
+        a.bank_swizzle != b.bank_swizzle || a.micro_tiled_mips != b.micro_tiled_mips ||
+        a.meta_info.htile_addr != b.meta_info.htile_addr || a.meta_info.cmask_addr ||
+        b.meta_info.cmask_addr || a.meta_info.fmask_addr || b.meta_info.fmask_addr ||
+        a.resources.layers != b.resources.layers || a.resources.levels != 1 ||
+        b.resources.levels != 1 || a.guest_size != b.guest_size || a.stencil_size != b.stencil_size)
+        return false;
+    const auto& src = a.mips_layout[0];
+    const auto& dst = b.mips_layout[0];
+    return !src.offset && !dst.offset && src.size == a.guest_size && dst.size == b.guest_size &&
+           src.pitch == dst.pitch && src.height == dst.height;
+}
+
+// These images can share one guest allocation without changing the meaning of
+// any byte in the old mip chain. Additional destination mips must be outside
+// that chain, not packed into its padding or interleaved between old layers.
+bool MatchesColorStoragePrefix(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        return !info.props.is_depth && !info.props.has_stencil && info.num_samples &&
+               info.guest_address && info.guest_size && !info.stencil_addr && !info.stencil_size &&
+               !info.meta_info.cmask_addr && !info.meta_info.fmask_addr &&
+               !info.meta_info.htile_addr;
+    };
+    if (!plain(a) || !plain(b) || a.num_samples != b.num_samples || a.type != b.type ||
+        a.size != b.size || a.props.is_volume != b.props.is_volume ||
+        a.props.is_block != b.props.is_block || a.props.is_tiled != b.props.is_tiled ||
+        a.props.is_pow2 != b.props.is_pow2 || !MatchesColorEncoding(a, b) || a.pitch != b.pitch ||
+        a.tile_mode != b.tile_mode || a.array_mode != b.array_mode || a.alt_tile != b.alt_tile ||
+        a.bank_swizzle != b.bank_swizzle || a.resources.layers != b.resources.layers ||
+        !a.resources.levels || a.resources.levels > b.resources.levels || b.resources.levels > 16 ||
+        a.guest_size > b.guest_size)
+        return false;
+
+    // MSAA can only migrate whole 2D subresources in the same sample
+    // arrangement. There is no mip-chain growth or block/volume equivalent.
+    if (a.num_samples > 1 &&
+        (a.type != AmdGpu::ImageType::Color2D || a.props.is_volume || a.props.is_block ||
+         a.resources.levels != 1 || b.resources.levels != 1 || a.guest_size != b.guest_size ||
+         a.mips_layout[0].offset || a.mips_layout[0].size != a.guest_size || !a.resources.layers ||
+         a.guest_size % a.resources.layers))
+        return false;
+    const u32 shared_mip_mask = (1u << a.resources.levels) - 1;
+    if ((a.micro_tiled_mips & shared_mip_mask) != (b.micro_tiled_mips & shared_mip_mask))
+        return false;
+    for (u32 mip = 0; mip < b.resources.levels; ++mip) {
+        const auto& dst = b.mips_layout[mip];
+        if (!dst.size || u64(dst.offset) + dst.size > b.guest_size)
+            return false;
+        if (mip < a.resources.levels) {
+            const auto& src = a.mips_layout[mip];
+            if (src.size != dst.size || src.offset != dst.offset || src.pitch != dst.pitch ||
+                src.height != dst.height || u64(src.offset) + src.size > a.guest_size)
+                return false;
+        } else if (dst.offset < a.guest_size) {
+            return false;
+        }
+    }
+    return a.resources.levels != b.resources.levels || a.guest_size == b.guest_size;
+}
+
+bool MatchesVolumeAliasPrefix(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    if (a.props.is_volume == b.props.is_volume || !a.guest_address || !b.guest_address ||
+        !a.guest_size || a.guest_size > b.guest_size || !MatchesColorEncoding(a, b) ||
+        a.size.width != b.size.width || a.size.height != b.size.height || a.pitch != b.pitch ||
+        a.tile_mode != b.tile_mode)
+        return false;
+    const auto& volume = a.props.is_volume ? a : b;
+    const auto& array = a.props.is_volume ? b : a;
+    if (volume.type != AmdGpu::ImageType::Color3D || array.type != AmdGpu::ImageType::Color2D ||
+        array.size.depth != 1 || volume.resources.layers != 1 || !volume.size.depth ||
+        !array.resources.layers || volume.size.depth > D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION ||
+        array.resources.layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || !a.resources.levels ||
+        a.resources.levels > b.resources.levels || b.resources.levels > VideoCore::MAX_MIPS)
+        return false;
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        const bool linear =
+            !info.props.is_tiled && info.array_mode == AmdGpu::ArrayMode::ArrayLinearAligned;
+        const bool thin = info.props.is_tiled && info.tile_mode == AmdGpu::TileMode::Thin1DThin &&
+                          info.array_mode == AmdGpu::ArrayMode::Array1DTiledThin1;
+        return (linear || thin) && !info.props.is_depth && !info.props.has_stencil &&
+               !info.props.is_block && !info.props.is_pow2 && !info.alt_tile &&
+               !info.bank_swizzle && !info.micro_tiled_mips && info.num_samples == 1 &&
+               !info.stencil_addr && !info.stencil_size && !info.meta_info.cmask_addr &&
+               !info.meta_info.fmask_addr && !info.meta_info.htile_addr;
+    };
+    if (!plain(a) || !plain(b) || a.props.is_tiled != b.props.is_tiled)
+        return false;
+    u32 bits{};
+    switch (a.pixel_format) {
+    // These formats preserve all guest channels across the native copy.
+    // Transformed formats require the same representation on both sides.
+    case vk::Format::eR8Unorm:
+    case vk::Format::eR8Snorm:
+    case vk::Format::eR8Uint:
+    case vk::Format::eR8Sint:
+    case vk::Format::eR8Srgb:
+        bits = 8;
+        break;
+    case vk::Format::eR8G8Unorm:
+    case vk::Format::eR8G8Snorm:
+    case vk::Format::eR8G8Uint:
+    case vk::Format::eR8G8Sint:
+    case vk::Format::eR8G8Srgb:
+    case vk::Format::eR5G6B5UnormPack16:
+    case vk::Format::eA1R5G5B5UnormPack16:
+    case vk::Format::eR5G5B5A1UnormPack16:
+    case vk::Format::eB4G4R4A4UnormPack16:
+    case vk::Format::eR16Unorm:
+    case vk::Format::eR16Snorm:
+    case vk::Format::eR16Uint:
+    case vk::Format::eR16Sint:
+    case vk::Format::eR16Sfloat:
+        bits = 16;
+        break;
+    case vk::Format::eR8G8B8A8Unorm:
+    case vk::Format::eR8G8B8A8Snorm:
+    case vk::Format::eR8G8B8A8Uint:
+    case vk::Format::eR8G8B8A8Sint:
+    case vk::Format::eR8G8B8A8Srgb:
+    case vk::Format::eB8G8R8A8Unorm:
+    case vk::Format::eB8G8R8A8Srgb:
+    case vk::Format::eA2B10G10R10UnormPack32:
+    case vk::Format::eA2B10G10R10UintPack32:
+    case vk::Format::eA2B10G10R10SintPack32:
+    case vk::Format::eA2B10G10R10SnormPack32:
+    case vk::Format::eR16G16Unorm:
+    case vk::Format::eR16G16Snorm:
+    case vk::Format::eR16G16Uint:
+    case vk::Format::eR16G16Sint:
+    case vk::Format::eR16G16Sfloat:
+    case vk::Format::eB10G11R11UfloatPack32:
+    case vk::Format::eE5B9G9R9UfloatPack32:
+    case vk::Format::eR32Sfloat:
+    case vk::Format::eR32Uint:
+    case vk::Format::eR32Sint:
+        bits = 32;
+        break;
+    case vk::Format::eR16G16B16A16Unorm:
+    case vk::Format::eR16G16B16A16Snorm:
+    case vk::Format::eR16G16B16A16Uint:
+    case vk::Format::eR16G16B16A16Sint:
+    case vk::Format::eR16G16B16A16Sfloat:
+    case vk::Format::eR32G32Sfloat:
+    case vk::Format::eR32G32Uint:
+    case vk::Format::eR32G32Sint:
+        bits = 64;
+        break;
+    case vk::Format::eR32G32B32Sfloat:
+    case vk::Format::eR32G32B32Uint:
+    case vk::Format::eR32G32B32Sint:
+        bits = 96;
+        break;
+    case vk::Format::eR32G32B32A32Sfloat:
+    case vk::Format::eR32G32B32A32Uint:
+    case vk::Format::eR32G32B32A32Sint:
+        bits = 128;
+        break;
+    default:
+        return false;
+    }
+    if (a.num_bits != bits)
+        return false;
+    // A 2D array keeps its layer count across mips; a volume shrinks in Z.
+    // Prove the same byte mapping for every resident source mip independently.
+    // Unlike a layer/slice count check alone, this also rejects shifted mip
+    // starts after an expansion and any hidden gap between mip layouts.
+    const auto validate = [bits](const VideoCore::ImageInfo& info) {
+        u64 end{};
+        for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+            const auto& layout = info.mips_layout[mip];
+            const u32 width = std::max(info.size.width >> mip, 1u);
+            const u32 height = std::max(info.size.height >> mip, 1u);
+            const u32 slices =
+                info.props.is_volume ? std::max(info.size.depth >> mip, 1u) : info.resources.layers;
+            // Thin1DThin has a thickness of one; no bytes are interleaved in Z.
+            const bool matching_rows =
+                info.props.is_tiled
+                    ? layout.height >= height && layout.pitch % 8 == 0 && layout.height % 8 == 0
+                    : layout.height == height;
+            const u64 bytes = u64(layout.pitch) * layout.height * (bits / 8) * slices;
+            if (layout.offset != end || layout.pitch < width || !matching_rows || !bytes ||
+                bytes != layout.size || end + bytes > info.guest_size)
+                return false;
+            end += bytes;
+        }
+        return end == info.guest_size;
+    };
+    if (!validate(a) || !validate(b))
+        return false;
+    for (u32 mip = 0; mip < a.resources.levels; ++mip) {
+        const auto& al = a.mips_layout[mip];
+        const auto& bl = b.mips_layout[mip];
+        if (al.offset != bl.offset || al.pitch != bl.pitch || al.height != bl.height ||
+            al.size > bl.size)
+            return false;
+    }
+    return true;
+}
+
+bool SupportsPlanarDepthStencil(ID3D12Device* device, DXGI_FORMAT dsv, u32 samples) {
+    const auto supports = [&](DXGI_FORMAT format, D3D12_FORMAT_SUPPORT1 flags) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                                     sizeof(support))) &&
+               (support.Support1 & flags) == flags;
+    };
+    const auto views = PlanarDepthStencilViews(dsv);
+    if (views.stencil == DXGI_FORMAT_UNKNOWN ||
+        !supports(dsv, D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL) ||
+        !supports(views.depth, D3D12_FORMAT_SUPPORT1_SHADER_LOAD))
+        return false;
+    if (samples == 1)
         return true;
-    switch (resource) {
-    case DXGI_FORMAT_R8_TYPELESS:
-        return view == DXGI_FORMAT_R8_UNORM || view == DXGI_FORMAT_R8_SNORM ||
-               view == DXGI_FORMAT_R8_UINT || view == DXGI_FORMAT_R8_SINT;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return view == DXGI_FORMAT_R8G8B8A8_UNORM || view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-               view == DXGI_FORMAT_R8G8B8A8_UINT || view == DXGI_FORMAT_R8G8B8A8_SINT ||
-               view == DXGI_FORMAT_R8G8B8A8_SNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return view == DXGI_FORMAT_B8G8R8A8_UNORM || view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-        return view == DXGI_FORMAT_B8G8R8X8_UNORM || view == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
-    case DXGI_FORMAT_R16_TYPELESS:
-        return view == DXGI_FORMAT_R16_FLOAT || view == DXGI_FORMAT_R16_UNORM ||
-               view == DXGI_FORMAT_R16_SNORM || view == DXGI_FORMAT_R16_UINT ||
-               view == DXGI_FORMAT_R16_SINT || view == DXGI_FORMAT_D16_UNORM;
-    case DXGI_FORMAT_R32_TYPELESS:
-        return view == DXGI_FORMAT_R32_FLOAT || view == DXGI_FORMAT_R32_UINT ||
-               view == DXGI_FORMAT_R32_SINT || view == DXGI_FORMAT_D32_FLOAT;
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-        return view == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-               view == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS ||
-               view == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
-    case DXGI_FORMAT_R24G8_TYPELESS:
-        return view == DXGI_FORMAT_D24_UNORM_S8_UINT || view == DXGI_FORMAT_R24_UNORM_X8_TYPELESS ||
-               view == DXGI_FORMAT_X24_TYPELESS_G8_UINT;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        return view == DXGI_FORMAT_R10G10B10A2_UNORM || view == DXGI_FORMAT_R10G10B10A2_UINT;
+    D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{dsv, samples};
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality,
+                                                 sizeof(quality))) &&
+           quality.NumQualityLevels &&
+           supports(views.depth, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) &&
+           supports(views.stencil, D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD);
+}
+
+bool IsPackedR5G5B5A1(vk::Format format) { return format == vk::Format::eR5G5B5A1UnormPack16; }
+bool IsPackedRgb16Format(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR5G6B5UnormPack16:
+    case vk::Format::eA1R5G5B5UnormPack16:
+    case vk::Format::eR5G5B5A1UnormPack16:
+    case vk::Format::eB4G4R4A4UnormPack16:
+        return true;
     default:
         return false;
     }
 }
-DXGI_FORMAT PresentationFormat(DXGI_FORMAT format) {
+bool IsExpandedA2B10G10R10(vk::Format format) {
+    return format == vk::Format::eA2B10G10R10SnormPack32 ||
+           format == vk::Format::eA2B10G10R10SintPack32;
+}
+bool IsExpandedRgb96Format(vk::Format format) {
+    return format == vk::Format::eR32G32B32Sfloat || format == vk::Format::eR32G32B32Uint ||
+           format == vk::Format::eR32G32B32Sint;
+}
+ImageCopyFormatPolicy::FormatFamily DirectCopyFormatFamily(vk::Format format) {
+    using Family = ImageCopyFormatPolicy::FormatFamily;
     switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-        return DXGI_FORMAT_B8G8R8X8_UNORM;
+    case vk::Format::eR8Unorm:
+    case vk::Format::eR8Snorm:
+    case vk::Format::eR8Uint:
+    case vk::Format::eR8Sint:
+        return Family::R8;
+    case vk::Format::eR8G8Unorm:
+    case vk::Format::eR8G8Snorm:
+    case vk::Format::eR8G8Uint:
+    case vk::Format::eR8G8Sint:
+        return Family::R8G8;
+    case vk::Format::eR8G8B8A8Unorm:
+    case vk::Format::eR8G8B8A8Srgb:
+    case vk::Format::eR8G8B8A8Uint:
+    case vk::Format::eR8G8B8A8Sint:
+    case vk::Format::eR8G8B8A8Snorm:
+        return Family::R8G8B8A8;
+    case vk::Format::eB8G8R8A8Unorm:
+    case vk::Format::eB8G8R8A8Srgb:
+        return Family::B8G8R8A8;
+    case vk::Format::eA2B10G10R10UnormPack32:
+    case vk::Format::eA2B10G10R10UintPack32:
+        return Family::R10G10B10A2;
+    case vk::Format::eR5G6B5UnormPack16:
+        return Family::R5G6B5;
+    case vk::Format::eR16Sfloat:
+    case vk::Format::eR16Unorm:
+    case vk::Format::eR16Snorm:
+    case vk::Format::eR16Uint:
+    case vk::Format::eR16Sint:
+        return Family::R16;
+    case vk::Format::eR16G16Sfloat:
+    case vk::Format::eR16G16Unorm:
+    case vk::Format::eR16G16Snorm:
+    case vk::Format::eR16G16Uint:
+    case vk::Format::eR16G16Sint:
+        return Family::R16G16;
+    case vk::Format::eR16G16B16A16Sfloat:
+    case vk::Format::eR16G16B16A16Unorm:
+    case vk::Format::eR16G16B16A16Snorm:
+    case vk::Format::eR16G16B16A16Uint:
+    case vk::Format::eR16G16B16A16Sint:
+        return Family::R16G16B16A16;
+    case vk::Format::eR32Sfloat:
+    case vk::Format::eR32Uint:
+    case vk::Format::eR32Sint:
+        return Family::R32;
+    case vk::Format::eB10G11R11UfloatPack32:
+        return Family::B10G11R11;
+    case vk::Format::eE5B9G9R9UfloatPack32:
+        return Family::E5B9G9R9;
+    case vk::Format::eR32G32Sfloat:
+    case vk::Format::eR32G32Uint:
+    case vk::Format::eR32G32Sint:
+        return Family::R32G32;
+    case vk::Format::eR32G32B32Sfloat:
+    case vk::Format::eR32G32B32Uint:
+    case vk::Format::eR32G32B32Sint:
+        return Family::R32G32B32;
+    case vk::Format::eR32G32B32A32Sfloat:
+    case vk::Format::eR32G32B32A32Uint:
+    case vk::Format::eR32G32B32A32Sint:
+        return Family::R32G32B32A32;
+    case vk::Format::eBc1RgbaUnormBlock:
+    case vk::Format::eBc1RgbaSrgbBlock:
+        return Family::BC1;
+    case vk::Format::eBc2UnormBlock:
+    case vk::Format::eBc2SrgbBlock:
+        return Family::BC2;
+    case vk::Format::eBc3UnormBlock:
+    case vk::Format::eBc3SrgbBlock:
+        return Family::BC3;
+    case vk::Format::eBc4UnormBlock:
+    case vk::Format::eBc4SnormBlock:
+        return Family::BC4;
+    case vk::Format::eBc5UnormBlock:
+    case vk::Format::eBc5SnormBlock:
+        return Family::BC5;
+    case vk::Format::eBc6HUfloatBlock:
+    case vk::Format::eBc6HSfloatBlock:
+        return Family::BC6H;
+    case vk::Format::eBc7UnormBlock:
+    case vk::Format::eBc7SrgbBlock:
+        return Family::BC7;
     default:
-        return format;
+        return Family::None;
     }
 }
-bool CompatibleImageViews(DXGI_FORMAT resource, DXGI_FORMAT first, DXGI_FORMAT second) {
-    return CompatibleTypelessView(resource, first) && CompatibleTypelessView(resource, second);
+Rgb96ImageFormat::NumberKind Rgb96NumberKind(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR32G32B32Sfloat:
+        return Rgb96ImageFormat::NumberKind::Float;
+    case vk::Format::eR32G32B32Uint:
+        return Rgb96ImageFormat::NumberKind::Uint;
+    case vk::Format::eR32G32B32Sint:
+        return Rgb96ImageFormat::NumberKind::Sint;
+    default:
+        throw std::runtime_error("Invalid D3D12 RGB96 image format");
+    }
+}
+bool IsCpuPackedConversionFormat(vk::Format format) {
+    return IsPackedR5G5B5A1(format) || IsExpandedA2B10G10R10(format);
 }
 } // namespace
 
-ImageCache::Image* ImageCache::FindPresentation(const VideoCore::ImageInfo& info) {
-    Image* result{};
-    for (auto& [key, image] : images) {
-        const auto& source = image->info;
-        if (!image->resident || image->cpu_dirty || image->logic_op || source.props.is_depth ||
-            source.props.is_volume || source.num_samples != 1 || image->base_layer != 0 ||
-            source.size.width != info.size.width || source.size.height != info.size.height ||
-            source.num_bits != info.num_bits || source.pitch != info.pitch ||
-            source.mips_layout[0].pitch != info.mips_layout[0].pitch ||
-            ((source.micro_tiled_mips ^ info.micro_tiled_mips) & 1) ||
-            source.tile_mode != info.tile_mode || source.alt_tile != info.alt_tile ||
-            source.bank_swizzle != info.bank_swizzle)
+bool IsExpandedSrgbFormat(vk::Format format) {
+    return format == vk::Format::eR8Srgb || format == vk::Format::eR8G8Srgb;
+}
+namespace {
+u32 ConvertedColorGuestBytes(vk::Format format) {
+    if (IsRgb96(format))
+        return 12;
+    if (format == vk::Format::eA2B10G10R10SintPack32 ||
+        format == vk::Format::eA2B10G10R10SnormPack32)
+        return 4;
+    if (format == vk::Format::eR5G5B5A1UnormPack16)
+        return 2;
+    return NarrowSrgbChannels(format);
+}
+
+bool SupportsGpuTransferFormat(const ImageCache::Image& image) {
+    if (image.packed_a2_snorm_output ||
+        (!image.logic_op && image.info.pixel_format == vk::Format::eA2B10G10R10SnormPack32))
+        return false;
+    return image.logic_op || !ConvertedColorGuestBytes(image.info.pixel_format) ||
+           (image.info.num_bits == 96 && IsRgb96(image.info.pixel_format)) ||
+           GpuColorTransferPacking(image.info) != ColorTransferPacking::None;
+}
+
+bool PrefersGpuTransfer(const ImageCache::Image& image) {
+    return image.info.props.is_tiled || image.logic_op || image.msaa ||
+           image.info.pixel_format == vk::Format::eB4G4R4A4UnormPack16 ||
+           GpuColorTransferPacking(image.info) != ColorTransferPacking::None;
+}
+
+} // namespace
+
+// Guest aliases may change the image's interpretation without changing its
+// bytes. A common DXGI family is not sufficient for formats with a transformed
+// carrier (expanded channels, repacked bits or synthetic alpha).
+bool MatchesColorEncoding(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    if (a.num_bits != b.num_bits)
+        return false;
+    if (a.pixel_format == b.pixel_format)
+        return true;
+    const auto converted = [](vk::Format format) {
+        return ConvertedColorGuestBytes(format) || format == vk::Format::eB4G4R4A4UnormPack16;
+    };
+    if (converted(a.pixel_format) || converted(b.pixel_format))
+        return false;
+    const auto first = ConvertImageFormat(a.pixel_format);
+    const auto second = ConvertImageFormat(b.pixel_format);
+    return first != DXGI_FORMAT_UNKNOWN && second != DXGI_FORMAT_UNKNOWN && first != second &&
+           TypelessFormat(first) == TypelessFormat(second);
+}
+
+ImageCache::PresentationView ImageCache::FindPresentation(const VideoCore::ImageInfo& info) {
+    PresentationView result{};
+    if (!info.guest_address || !info.guest_size ||
+        info.guest_address > UINT64_MAX - info.guest_size || info.resources.levels != 1 ||
+        info.resources.layers != 1 || info.num_samples != 1 || info.size.depth != 1 ||
+        !info.size.width || !info.size.height || !info.num_bits || info.props.is_depth ||
+        info.props.is_volume || info.props.is_block)
+        return result;
+
+    const auto identity = [&](VAddr address) {
+        return canonicalize ? canonicalize(address, info.guest_size)
+                            : ResourceCache::Identity{address, false};
+    };
+    const auto requested = identity(info.guest_address);
+    const auto same_backing = [&](VAddr address) {
+        if (address > UINT64_MAX - info.guest_size)
+            return false;
+        const auto candidate = identity(address);
+        return candidate.address == requested.address && candidate.physical == requested.physical;
+    };
+    const auto target_format = ConvertImageFormat(info.pixel_format);
+
+    for (auto& [key, entry] : images) {
+        auto& image = *entry;
+        const auto& source = image.info;
+        const auto find_subresource = [&]() -> std::optional<u32> {
+            if (!image.resident || image.cpu_dirty || image.logic_op ||
+                image.packed_a2_snorm_output || source.props.is_depth || source.props.is_volume ||
+                source.props.is_block || source.num_samples != 1 ||
+                source.num_bits != info.num_bits || source.props.is_tiled != info.props.is_tiled ||
+                source.tile_mode != info.tile_mode || source.array_mode != info.array_mode ||
+                source.alt_tile != info.alt_tile || source.bank_swizzle != info.bank_swizzle ||
+                ((IsCpuPackedConversionFormat(source.pixel_format) ||
+                  IsCpuPackedConversionFormat(info.pixel_format) ||
+                  IsExpandedSrgbFormat(source.pixel_format) ||
+                  IsExpandedSrgbFormat(info.pixel_format) ||
+                  IsExpandedRgb96Format(source.pixel_format) ||
+                  IsExpandedRgb96Format(info.pixel_format)) &&
+                 source.pixel_format != info.pixel_format))
+                return {};
+            const auto native = image.Native()->GetDesc();
+            if (native.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                native.DepthOrArraySize != image.native_layers ||
+                native.MipLevels != source.resources.levels ||
+                (!CompatibleTypelessView(native.Format, target_format) &&
+                 LinearFormat(native.Format) != LinearFormat(target_format)))
+                return {};
+
+            const auto& view_layout = info.mips_layout[0];
+            for (u32 mip = 0; mip < native.MipLevels; ++mip) {
+                const auto& layout = source.mips_layout[mip];
+                if (std::max<u64>(1, native.Width >> mip) != info.size.width ||
+                    std::max(1u, native.Height >> mip) != info.size.height ||
+                    layout.pitch != view_layout.pitch || !source.resources.layers ||
+                    layout.size % source.resources.layers != 0 ||
+                    u64(layout.offset) + layout.size > source.guest_size)
+                    continue;
+                const u32 slice_bytes = layout.size / source.resources.layers;
+                if (source.props.is_tiled) {
+                    // Keep the original base-mip/base-slice fast path for tiled color. A
+                    // tiled slice or mip may change its guest address decoding/swizzle.
+                    if (mip == 0 && image.base_layer == 0 && source.pitch == info.pitch &&
+                        ((source.micro_tiled_mips ^ info.micro_tiled_mips) & 1) == 0 &&
+                        layout.offset == 0 && info.guest_size <= slice_bytes &&
+                        same_backing(source.guest_address))
+                        return 0;
+                    continue;
+                }
+                if (slice_bytes != info.guest_size || layout.height != view_layout.height ||
+                    source.guest_address > UINT64_MAX - source.guest_size)
+                    continue;
+                const VAddr mip_base = source.guest_address + layout.offset;
+                const auto from_offset = [&](u64 offset) -> std::optional<u32> {
+                    if (offset >= layout.size || offset % slice_bytes)
+                        return {};
+                    const u64 layer = offset / slice_bytes;
+                    if (layer < image.base_layer ||
+                        layer - image.base_layer >= image.native_layers ||
+                        !same_backing(mip_base + offset))
+                        return {};
+                    return mip + u32(layer - image.base_layer) * native.MipLevels;
+                };
+                if (info.guest_address >= mip_base) {
+                    if (const auto view = from_offset(info.guest_address - mip_base))
+                        return view;
+                }
+                if (!canonicalize || !requested.physical ||
+                    !Overlaps(image, info.guest_address, info.guest_size))
+                    continue;
+                const auto mip_backing = canonicalize(mip_base, layout.size);
+                if (mip_backing.physical) {
+                    if (requested.address >= mip_backing.address) {
+                        if (const auto view = from_offset(requested.address - mip_backing.address))
+                            return view;
+                    }
+                    continue;
+                }
+                // A sparse mip need not have a contiguous physical identity. Ask only
+                // for the complete individual slices of an overlapping allocation.
+                for (u32 local = 0; local < image.native_layers; ++local) {
+                    if (const auto view = from_offset(u64(image.base_layer + local) * slice_bytes))
+                        return view;
+                }
+            }
+            return {};
+        };
+        const auto subresource = find_subresource();
+        if (!subresource) {
+            if ((image.written || image.stencil_written) &&
+                Overlaps(image, info.guest_address, info.guest_size))
+                result.conflicting_write = true;
             continue;
-        auto first = canonicalize ? canonicalize(source.guest_address, info.guest_size)
-                                  : ResourceCache::Identity{source.guest_address, false};
-        auto second = canonicalize ? canonicalize(info.guest_address, info.guest_size)
-                                   : ResourceCache::Identity{info.guest_address, false};
-        if (first.address != second.address || first.physical != second.physical)
+        }
+        if (result.image && result.image->written && image.written) {
+            result.conflicting_write = true;
             continue;
-        const auto format = image->Native()->GetDesc().Format;
-        const auto target_format = ConvertFormat(info.pixel_format);
-        const bool compatible = CompatibleTypelessView(format, target_format) ||
-                                PresentationFormat(format) == PresentationFormat(target_format);
-        if (compatible &&
-            (!result ||
-             (image->written != result->written ? image->written : image->age > result->age)))
-            result = image.get();
+        }
+        if (!result.image ||
+            (image.written != result.image->written ? image.written
+                                                    : image.age > result.image->age)) {
+            result.image = &image;
+            result.subresource = *subresource;
+        }
     }
     return result;
+}
+
+bool SupportsPackedFloatStorage(ID3D12Device* device, DXGI_FORMAT format, bool volume,
+                                bool requires_load) {
+    if (!device || !IsPackedFloatStorage(format))
+        return false;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+    const auto dimension =
+        volume ? D3D12_FORMAT_SUPPORT1_TEXTURE3D : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                                 sizeof(support))) &&
+           (support.Support1 & dimension) &&
+           (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) &&
+           (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) &&
+           (!requires_load || (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD));
+}
+
+DXGI_FORMAT ConvertImageFormat(vk::Format format) {
+    switch (format) {
+    case vk::Format::eR32G32B32Sfloat:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case vk::Format::eR32G32B32Uint:
+        return DXGI_FORMAT_R32G32B32A32_UINT;
+    case vk::Format::eR32G32B32Sint:
+        return DXGI_FORMAT_R32G32B32A32_SINT;
+    default:
+        return ConvertFormat(format);
+    }
 }
 
 DXGI_FORMAT ConvertFormat(vk::Format format) {
@@ -108,6 +686,11 @@ DXGI_FORMAT ConvertFormat(vk::Format format) {
         return DXGI_FORMAT_R8_UINT;
     case vk::Format::eR8Sint:
         return DXGI_FORMAT_R8_SINT;
+    // D3D12 has no one- or two-channel sRGB typed view. Store these guest texels in
+    // RGBA8 sRGB; CopyRows packs the guest channels and SRVs restore missing defaults.
+    case vk::Format::eR8Srgb:
+    case vk::Format::eR8G8Srgb:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     case vk::Format::eR8G8Unorm:
         return DXGI_FORMAT_R8G8_UNORM;
     case vk::Format::eR8G8Snorm:
@@ -131,7 +714,6 @@ DXGI_FORMAT ConvertFormat(vk::Format format) {
     case vk::Format::eR5G6B5UnormPack16:
         return DXGI_FORMAT_B5G6R5_UNORM;
     case vk::Format::eA1R5G5B5UnormPack16:
-        return DXGI_FORMAT_B5G5R5A1_UNORM;
     case vk::Format::eB4G4R4A4UnormPack16:
         return DXGI_FORMAT_B4G4R4A4_UNORM;
     case vk::Format::eB8G8R8A8Srgb:
@@ -140,6 +722,12 @@ DXGI_FORMAT ConvertFormat(vk::Format format) {
         return DXGI_FORMAT_R10G10B10A2_UNORM;
     case vk::Format::eA2B10G10R10UintPack32:
         return DXGI_FORMAT_R10G10B10A2_UINT;
+    case vk::Format::eA2B10G10R10SnormPack32:
+        return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    case vk::Format::eA2B10G10R10SintPack32:
+        return DXGI_FORMAT_R32G32B32A32_SINT;
+    case vk::Format::eR5G5B5A1UnormPack16:
+        return DXGI_FORMAT_B5G5R5A1_UNORM;
     case vk::Format::eR16Sfloat:
         return DXGI_FORMAT_R16_FLOAT;
     case vk::Format::eR16Unorm:
@@ -247,6 +835,7 @@ void ImageCache::Initialize(D3D12DeviceContext& context, ResourceCache::Read rea
                             ShaderCache* shader_cache, std::shared_ptr<TransferPool> pool,
                             const ResourceCache* aliases) {
     device = &context;
+    depth_stencil_support.clear();
     alias_cache = aliases;
     transfer_pool = std::move(pool);
     if (!transfer_pool) {
@@ -310,6 +899,156 @@ bool ImageCache::HasDirtyImages() const {
         return entry.second->written || entry.second->stencil_written;
     });
 }
+bool ImageCache::HasPendingWrites(VAddr address, u64 size) const {
+    return std::ranges::any_of(images, [&](const auto& entry) {
+        const auto& image = *entry.second;
+        return (image.written || image.stencil_written) && Overlaps(image, address, size);
+    });
+}
+
+ImageCache::Image* ImageCache::FindResolveSource(const VideoCore::ImageInfo& requested,
+                                                 u32 first_layer, u32 layers,
+                                                 u32 destination_levels) {
+    if (!persistent || !requested.guest_address || !requested.guest_size || !layers ||
+        !requested.resources.levels || requested.resources.levels > 16 ||
+        requested.props.is_depth || requested.props.is_volume || requested.props.is_block)
+        return nullptr;
+    Image* selected{};
+    for (auto& [key, image] : images) {
+        if (!(image->written || image->stencil_written) ||
+            !Overlaps(*image, requested.guest_address, requested.guest_size))
+            continue;
+        const auto& cached = image->info;
+        if (selected || !image->written || image->stencil_written || !image->resident ||
+            image->cpu_dirty || image->download_requested || image->invalidate_after_download ||
+            (image->logic_op || image->packed_a2_snorm_output) || cached.props.is_depth ||
+            cached.props.is_volume || cached.props.is_block ||
+            cached.props.is_pow2 != requested.props.is_pow2 ||
+            cached.props.is_tiled != requested.props.is_tiled ||
+            cached.pixel_format != requested.pixel_format || cached.type != requested.type ||
+            cached.size != requested.size || cached.num_bits != requested.num_bits ||
+            cached.num_samples != requested.num_samples || cached.pitch != requested.pitch ||
+            cached.tile_mode != requested.tile_mode || cached.array_mode != requested.array_mode ||
+            cached.alt_tile != requested.alt_tile ||
+            cached.bank_swizzle != requested.bank_swizzle ||
+            cached.micro_tiled_mips != requested.micro_tiled_mips ||
+            cached.resources.levels != requested.resources.levels ||
+            cached.resources.layers != requested.resources.layers ||
+            cached.guest_size != requested.guest_size ||
+            cached.meta_info.cmask_addr != requested.meta_info.cmask_addr ||
+            cached.meta_info.fmask_addr != requested.meta_info.fmask_addr ||
+            first_layer < image->base_layer)
+            return nullptr;
+        const u32 local = first_layer - image->base_layer;
+        if (local >= image->native_layers || layers > image->native_layers - local)
+            return nullptr;
+        for (u32 mip = 0; mip < requested.resources.levels; ++mip) {
+            const auto& a = cached.mips_layout[mip];
+            const auto& b = requested.mips_layout[mip];
+            if (a.size != b.size || a.offset != b.offset || a.pitch != b.pitch ||
+                a.height != b.height)
+                return nullptr;
+        }
+        if (cached.guest_address != requested.guest_address) {
+            if (!canonicalize)
+                return nullptr;
+            const auto cached_id = canonicalize(cached.guest_address, cached.guest_size);
+            const auto requested_id = canonicalize(requested.guest_address, requested.guest_size);
+            if (!cached_id.physical || !requested_id.physical ||
+                cached_id.address != requested_id.address)
+                return nullptr;
+        }
+        const auto desc = image->Native()->GetDesc();
+        const auto format = ConvertImageFormat(requested.pixel_format);
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.Width != requested.size.width || desc.Height != requested.size.height ||
+            desc.DepthOrArraySize != image->native_layers ||
+            desc.MipLevels != requested.resources.levels ||
+            desc.SampleDesc.Count != requested.num_samples ||
+            !CompatibleTypelessView(desc.Format, format))
+            return nullptr;
+        if (image->msaa &&
+            (image->native_layers != layers || desc.MipLevels != destination_levels)) {
+            // A different array size needs the shader path. Keep the old exact-size
+            // staging route if the source format cannot be loaded by that shader.
+            constexpr auto required = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
+                                      D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                                      D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+            if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+                FAILED(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                                             sizeof(support))) ||
+                (support.Support1 & required) != required)
+                return nullptr;
+        }
+        selected = image.get();
+    }
+    if (selected) {
+        // GetImage(destination) must not evict the resident source before recording.
+        selected->batch = batch;
+        selected->age = ++age;
+    }
+    return selected;
+}
+
+ImageCache::Image* ImageCache::FindDepthStencilCopySource(const VideoCore::ImageInfo& requested,
+                                                          u32 first_layer, u32 layers,
+                                                          bool copy_depth, bool copy_stencil) {
+    if (!persistent || !requested.num_samples || !requested.props.is_depth ||
+        !requested.guest_address || !requested.guest_size || !layers ||
+        u64(first_layer) + layers > requested.resources.layers ||
+        (copy_stencil && !requested.props.has_stencil))
+        return nullptr;
+
+    const auto same_backing = [&](VAddr a, VAddr b, u64 size) {
+        if (!a || !b || !size)
+            return false;
+        if (a == b)
+            return true;
+        if (!canonicalize)
+            return false;
+        const auto first = canonicalize(a, size);
+        const auto second = canonicalize(b, size);
+        return first.physical && second.physical && first.address == second.address;
+    };
+    Image* selected{};
+    for (auto& [key, image] : images) {
+        if (!(image->written || image->stencil_written) ||
+            (!Overlaps(*image, requested.guest_address, requested.guest_size) &&
+             !Overlaps(*image, requested.stencil_addr, requested.stencil_size)))
+            continue;
+
+        // A plane that wasn't written can reflect a distinct guest read address.
+        // Only consume native copies of planes the GPU actually owns.
+        if (selected || !image->has_depth || image->has_stencil != requested.props.has_stencil ||
+            (copy_depth && !image->written) || (copy_stencil && !image->stencil_written) ||
+            !image->resident || image->cpu_dirty || image->download_requested ||
+            image->invalidate_after_download || image->logic_op ||
+            bool(image->msaa) != (requested.num_samples > 1) || first_layer < image->base_layer ||
+            u64(first_layer - image->base_layer) + layers > image->native_layers ||
+            !MatchesDepthStencilStorage(image->info, requested) ||
+            !same_backing(image->info.guest_address, requested.guest_address,
+                          requested.guest_size) ||
+            (image->has_stencil && !same_backing(image->info.stencil_addr, requested.stencil_addr,
+                                                 requested.stencil_size)))
+            return nullptr;
+
+        const auto desc = image->Native()->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.Width != requested.size.width || desc.Height != requested.size.height ||
+            desc.DepthOrArraySize != image->native_layers || desc.MipLevels != 1 ||
+            desc.SampleDesc.Count != requested.num_samples ||
+            !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            return nullptr;
+        selected = image.get();
+    }
+    if (selected) {
+        selected->batch = batch;
+        selected->age = ++age;
+    }
+    return selected;
+}
+
 bool ImageCache::RequestDownloads(std::span<const ResourceCache::Range> ranges, bool all) {
     bool found{};
     for (auto& [key, image] : images) {
@@ -340,7 +1079,7 @@ void ImageCache::InvalidateCpu(std::span<const ResourceCache::Range> ranges, boo
     }
 }
 u64 ImageCache::MemoryBytes() const {
-    u64 bytes = native_bytes + transfers.MemoryBytes();
+    u64 bytes = native_bytes + allocator.Stats().live_bytes + transfers.MemoryBytes();
     if (tilizer)
         bytes += tilizer->MemoryBytes();
     for (const auto& [key, image] : images)
@@ -348,7 +1087,13 @@ u64 ImageCache::MemoryBytes() const {
                  image->stencil_guest.capacity() + image->stencil_linear.capacity();
     return bytes;
 }
+void ImageCache::ReclaimResolveScratch() {
+    const u64 completed = device->CompletedValue();
+    std::erase_if(retired_resolve_scratch,
+                  [completed](const auto& resource) { return resource.first <= completed; });
+}
 void ImageCache::TrimMemory(u64 target, bool writeback) {
+    ReclaimResolveScratch();
     while (MemoryBytes() > target && !images.empty()) {
         auto oldest = images.end();
         for (auto it = images.begin(); it != images.end(); ++it)
@@ -377,17 +1122,30 @@ void ImageCache::TrimMemory(u64 target, bool writeback) {
 void ImageCache::BeginBatch() {
     if (!async_recording)
         device->WaitForGpu();
+    ReclaimResolveScratch();
     if (tilizer)
         tilizer->BeginBatch();
     ++batch;
 }
 ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_FORMAT format,
-                                        D3D12_RESOURCE_FLAGS flags, u32 base_layer,
-                                        u32 layer_count, bool logic_op, u32 logic_mask) {
-    if (info.num_bits == 96 && info.props.is_tiled)
-        throw std::runtime_error("RGB96 guest images require linear tiling");
-    if (!logic_op)
+                                        D3D12_RESOURCE_FLAGS flags, u32 base_layer, u32 layer_count,
+                                        bool logic_op, u32 logic_mask, bool blending_enabled,
+                                        bool depth_stencil_enabled, bool alpha_to_coverage_enabled,
+                                        bool packed_a2_snorm_output,
+                                        const ImageMigration& migrate_image) {
+    if (!VideoCore::SupportsRgb96Tiling(info))
+        throw std::runtime_error("D3D12 RGB96 tiled images require thin/depth 1D micro-tiling");
+    if (!logic_op && !packed_a2_snorm_output)
         logic_mask = 0;
+    if (packed_a2_snorm_output &&
+        (logic_op || info.pixel_format != vk::Format::eA2B10G10R10SnormPack32 ||
+         !(flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)))
+        throw std::runtime_error("Invalid D3D12 packed A2 SNORM output image mode");
+    const u32 converted_guest_bytes = ConvertedColorGuestBytes(info.pixel_format);
+    if (converted_guest_bytes &&
+        (info.num_bits != converted_guest_bytes * 8 || info.props.is_depth || info.props.is_block ||
+         (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+        throw std::runtime_error("Invalid D3D12 converted color layout or UAV usage");
     const bool has_stencil =
         info.props.is_depth && info.props.has_stencil && info.stencil_addr != 0;
     // ImageInfo aliases the stencil backing into guest_address when Z is invalid and marks it
@@ -432,14 +1190,459 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     if (info.props.is_volume && (base_layer || layer_count != 1 || info.resources.layers != 1))
         throw std::runtime_error("Invalid D3D12 volume image layer selection");
     const bool multisampled = info.num_samples > 1;
-    const DXGI_FORMAT view_format =
-        logic_op ? DXGI_FORMAT_R32G32B32A32_UINT : ConvertFormat(info.pixel_format);
+    DXGI_FORMAT view_format = logic_op || packed_a2_snorm_output
+                                  ? DXGI_FORMAT_R32G32B32A32_UINT
+                                  : ConvertImageFormat(info.pixel_format);
+    const bool packed_rgb16_guest = IsPackedRgb16Format(info.pixel_format);
+    bool packed_msaa_sample_count_checked = false;
+    if (packed_rgb16_guest) {
+        if (info.props.is_block || info.props.is_depth || info.num_bits != 16 ||
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            throw std::runtime_error(
+                "D3D12 packed RGB16 image has an incompatible layout or usage");
+        if (multisampled && logic_op)
+            throw std::runtime_error("D3D12 packed RGB16 MSAA with logic-op is not supported");
+    }
+    if (IsExpandedRgb96Format(info.pixel_format)) {
+        const auto forbidden_flags =
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        if (info.num_bits != 96 || info.props.is_block || info.props.is_depth || logic_op ||
+            (flags & forbidden_flags))
+            throw std::runtime_error("D3D12 RGB96 images cannot use guest UAV or depth views");
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+        winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                   &support, sizeof(support)));
+        const auto texture_support = info.props.is_volume ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
+                                                          : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+        if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) ||
+            !(support.Support1 & texture_support))
+            throw std::runtime_error(
+                "D3D12 device lacks shader-load texture support for expanded RGB96 images");
+        if (multisampled) {
+            const auto transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            if (!(transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) ||
+                !(transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+                throw std::runtime_error(
+                    "D3D12 device lacks RGB96 multisample transfer-view support");
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            if (!transfer_quality.NumQualityLevels)
+                throw std::runtime_error(
+                    "D3D12 device lacks RGB96 multisample transfer-view quality levels");
+        }
+        format = view_format;
+    }
+    if (IsCpuPackedConversionFormat(info.pixel_format)) {
+        const bool packed_r5 = IsPackedR5G5B5A1(info.pixel_format);
+        const bool packed_a2_sint = info.pixel_format == vk::Format::eA2B10G10R10SintPack32;
+        const bool packed_a2_snorm = info.pixel_format == vk::Format::eA2B10G10R10SnormPack32;
+        const bool packed_a2_msaa_target = packed_a2_sint && multisampled &&
+                                           (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+                                           !logic_op;
+        const bool packed_a2_snorm_msaa_read =
+            packed_a2_snorm && multisampled && !(flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        const bool packed_a2_snorm_msaa_target = packed_a2_snorm && multisampled &&
+                                                 packed_a2_snorm_output &&
+                                                 (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        const bool packed_a2_snorm_logic_msaa_target =
+            packed_a2_snorm && multisampled && logic_op &&
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        const u32 expected_bits = packed_r5 ? 16 : 32;
+        if (info.props.is_block || info.props.is_depth || info.num_bits != expected_bits ||
+            (logic_op && !packed_r5 && !packed_a2_sint && !packed_a2_snorm) ||
+            (logic_op && packed_a2_snorm && !(flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) ||
+            (multisampled && !packed_r5 && !packed_a2_msaa_target && !packed_a2_snorm_msaa_read &&
+             !packed_a2_snorm_msaa_target && !packed_a2_snorm_logic_msaa_target) ||
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+            throw std::runtime_error(
+                "D3D12 packed-format conversion rejects this depth/logic-op/MSAA use; MSAA "
+                "supports R5, A2 SINT render targets, read-only A2 SNORM images, and gated A2 "
+                "SNORM packed or logic-op render targets");
+        if (!packed_r5 && (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            if (packed_a2_snorm && packed_a2_snorm_output) {
+                const PackedImageCapabilities::A2SnormRenderTargetUse usage{
+                    .format_is_a2_snorm = true,
+                    .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                    .samples = info.num_samples,
+                    .render_target_enabled = true,
+                    .codec_available = true,
+                    .blending_enabled = blending_enabled,
+                    .logic_op_enabled = logic_op,
+                    .depth_enabled = depth_stencil_enabled || info.props.is_depth ||
+                                     (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                    .native_depth_stencil_path = packed_a2_snorm_output && depth_stencil_enabled,
+                    .unordered_access = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                    .alpha_to_coverage_enabled = alpha_to_coverage_enabled,
+                    .has_color_writes = logic_mask != 0,
+                };
+                if (!PackedImageCapabilities::CanUseA2SnormRenderTarget(usage))
+                    throw std::runtime_error(
+                        "D3D12 packed A2 SNORM output requires a 2D target with a supported "
+                        "sample count "
+                        "with a nonzero write mask and a compatible native depth/stencil path, "
+                        "without blending, logic-op, UAV or alpha-to-coverage");
+            } else if (packed_a2_snorm && logic_op) {
+                const PackedImageCapabilities::A2SnormLogicOpUse usage{
+                    .format_is_a2_snorm = true,
+                    .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                    .samples = info.num_samples,
+                    .render_target_enabled = true,
+                    .logic_op_enabled = true,
+                    .logic_op_codec_available = true,
+                    .blending_enabled = blending_enabled,
+                    .depth_enabled = depth_stencil_enabled || info.props.is_depth ||
+                                     (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                    .unordered_access = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                    .alpha_to_coverage_enabled = alpha_to_coverage_enabled,
+                };
+                if (!PackedImageCapabilities::CanUseA2SnormLogicOp(usage))
+                    throw std::runtime_error(
+                        "D3D12 A2 SNORM logic-op rejects unsupported dimensions, samples, "
+                        "blending, depth/stencil, UAV or alpha-to-coverage");
+            } else {
+                const PackedImageCapabilities::A2SintRenderTargetUse usage{
+                    .format_is_a2_sint = packed_a2_sint,
+                    .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                    .samples = info.num_samples,
+                    .logic_op_enabled = logic_op,
+                    .logic_op_codec_available = packed_a2_sint,
+                    .depth_enabled =
+                        info.props.is_depth || (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+                    .unordered_access = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                };
+                if (!PackedImageCapabilities::CanUseA2SintRenderTarget(usage))
+                    throw std::runtime_error(
+                        "D3D12 expanded A2 render targets require supported 2D SINT usage; "
+                        "logic-op remains single-sample and blend/depth/UAV/alpha-to-coverage are "
+                        "unsupported");
+            }
+        }
+        format = view_format;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+        winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                   &support, sizeof(support)));
+        const auto texture_support = info.props.is_volume ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
+                                                          : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+        if ((!multisampled && !(support.Support1 & (D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
+                                                    D3D12_FORMAT_SUPPORT1_SHADER_LOAD))) ||
+            !(support.Support1 & texture_support))
+            throw std::runtime_error(
+                "D3D12 device lacks sampling or texture-dimension support for the converted packed "
+                "image format");
+        if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            const bool typed_view =
+                support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+            const bool typed_load = support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
+            const bool typed_store = support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+            if (!packed_r5 || !typed_view || !typed_load || !typed_store)
+                throw std::runtime_error(
+                    "D3D12 packed-format UAV requires device-confirmed typed load and store");
+        }
+        if ((flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+            !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+            throw std::runtime_error(
+                "D3D12 device lacks render-target support for the converted packed image");
+        if (packed_a2_snorm_msaa_read) {
+            const DXGI_FORMAT transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS image_quality{view_format,
+                                                                        info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &image_quality, sizeof(image_quality)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            const PackedImageCapabilities::DeviceSupport image_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = image_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target = (transfer_support.Support1 &
+                                              D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = transfer_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::A2SnormMultisampleReadUse use{
+                .format_is_a2_snorm = packed_a2_snorm,
+                .texture_2d = IsImage2D(info.type) && !info.props.is_volume,
+                .samples = info.num_samples,
+                .shader_resource_enabled = (flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0,
+                .volume = info.props.is_volume,
+                .render_target = (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+                .depth =
+                    info.props.is_depth || (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0,
+                .unordered_access = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                .logic_op = logic_op,
+                .image_view = image_capabilities,
+                .transfer_view = transfer_capabilities,
+            };
+            if (!PackedImageCapabilities::CanUseA2SnormMultisampleRead(use))
+                throw std::runtime_error(
+                    "D3D12 A2 SNORM multisample sampling requires supported read-only 2D FLOAT "
+                    "and UINT transfer views at the requested sample count");
+            packed_msaa_sample_count_checked = true;
+        }
+        if (packed_a2_snorm_msaa_target || packed_a2_snorm_logic_msaa_target) {
+            const DXGI_FORMAT transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS view_quality{view_format,
+                                                                       info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &view_quality, sizeof(view_quality)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            const PackedImageCapabilities::DeviceSupport render_target_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = view_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target = (transfer_support.Support1 &
+                                              D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = transfer_quality.NumQualityLevels != 0,
+            };
+            if (!PackedImageCapabilities::CanUseA2SnormMultisampleRenderTarget(
+                    info.num_samples, render_target_capabilities, transfer_capabilities))
+                throw std::runtime_error(
+                    "D3D12 device lacks A2 SNORM multisample target, transfer-view or quality "
+                    "support for the requested count");
+            packed_msaa_sample_count_checked = true;
+        }
+        if (packed_a2_msaa_target) {
+            const DXGI_FORMAT transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS view_quality{view_format,
+                                                                       info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &view_quality, sizeof(view_quality)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            const PackedImageCapabilities::DeviceSupport render_target_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = view_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target = (transfer_support.Support1 &
+                                              D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = transfer_quality.NumQualityLevels != 0,
+            };
+            if (!PackedImageCapabilities::CanUseA2SintMultisampleRenderTarget(
+                    render_target_capabilities, transfer_capabilities))
+                throw std::runtime_error(
+                    "D3D12 device lacks A2 SINT multisample target, transfer-view or quality "
+                    "support for the requested count");
+            packed_msaa_sample_count_checked = true;
+        }
+    }
+    if (packed_rgb16_guest && !logic_op && (!IsPackedR5G5B5A1(info.pixel_format) || multisampled)) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+        winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                   &support, sizeof(support)));
+        PackedImageCapabilities::DeviceSupport capabilities{
+            .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+            .texture_3d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D) != 0,
+            .shader_sample = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0,
+            .shader_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+            .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+            .blendable = (support.Support1 & D3D12_FORMAT_SUPPORT1_BLENDABLE) != 0,
+            .typed_uav_view =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0,
+            .typed_uav_load = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0,
+            .typed_uav_store = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0,
+            .multisample_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+            .multisample_render_target =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+            .multisample_resolve =
+                (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) != 0,
+        };
+        const auto texture_usage = info.props.is_volume ? PackedImageCapabilities::Usage::Texture3D
+                                                        : PackedImageCapabilities::Usage::Texture2D;
+        if (!PackedImageCapabilities::Supports(capabilities, texture_usage))
+            throw std::runtime_error(
+                "D3D12 device lacks texture-dimension support for a packed RGB16 image");
+        if ((flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+            !PackedImageCapabilities::Supports(capabilities,
+                                               PackedImageCapabilities::Usage::RenderTarget))
+            throw std::runtime_error(
+                "D3D12 device lacks render-target support for a packed RGB16 image");
+        if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+            !PackedImageCapabilities::Supports(capabilities,
+                                               PackedImageCapabilities::Usage::TypedUav))
+            throw std::runtime_error(
+                "D3D12 packed RGB16 UAV requires device-confirmed typed view, load and store");
+        if (multisampled) {
+            const auto transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS view_quality{view_format,
+                                                                       info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &view_quality, sizeof(view_quality)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            const bool sample_count_supported =
+                view_quality.NumQualityLevels && transfer_quality.NumQualityLevels;
+            capabilities.sample_count_supported = sample_count_supported;
+            PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load = capabilities.multisample_load,
+                .sample_count_supported = sample_count_supported,
+            };
+            using PackedImageCapabilities::Supports;
+            using PackedImageCapabilities::Usage;
+            if (!Supports(capabilities, Usage::MultisampleRenderTarget))
+                throw std::runtime_error(
+                    "D3D12 device lacks packed RGB16 multisample render-target support or quality "
+                    "levels");
+            if (!Supports(transfer_capabilities, Usage::MultisampleTransfer))
+                throw std::runtime_error(
+                    "D3D12 device lacks packed RGB16 multisample sample-plane transfer support");
+            packed_msaa_sample_count_checked = true;
+        }
+    }
+    if (IsExpandedSrgbFormat(info.pixel_format)) {
+        const auto srgb_format = info.pixel_format == vk::Format::eR8Srgb
+                                     ? ExpandedSrgbImageFormat::Format::R8
+                                     : ExpandedSrgbImageFormat::Format::R8G8;
+        const u32 expected_bits = info.pixel_format == vk::Format::eR8Srgb ? 8 : 16;
+        const auto rejected_flags =
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        if (info.num_bits != expected_bits || info.props.is_depth || info.props.is_block ||
+            logic_op || (flags & rejected_flags))
+            throw std::runtime_error("D3D12 R8/RG8 sRGB expansion rejects incompatible format, "
+                                     "logic-op, UAV or depth use");
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+        winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                   &support, sizeof(support)));
+        const auto texture_support = info.props.is_volume ? D3D12_FORMAT_SUPPORT1_TEXTURE3D
+                                                          : D3D12_FORMAT_SUPPORT1_TEXTURE2D;
+        if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) ||
+            !(support.Support1 & texture_support))
+            throw std::runtime_error(
+                "D3D12 device lacks sRGB sampling support for expanded R8/RG8 images");
+        if (multisampled) {
+            const auto transfer_format = GetMsaaFormat(view_format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS view_quality{view_format,
+                                                                       info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &view_quality, sizeof(view_quality)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           info.num_samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+            const ExpandedSrgbImagePolicy::DeviceSupport guest_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_sample = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = view_quality.NumQualityLevels != 0,
+            };
+            const ExpandedSrgbImagePolicy::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target = (transfer_support.Support1 &
+                                              D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = transfer_quality.NumQualityLevels != 0,
+            };
+            const ExpandedSrgbImagePolicy::MultisampleUse use{
+                .format = srgb_format,
+                .guest_bits = info.num_bits,
+                .samples = info.num_samples,
+                .mip_levels = info.resources.levels,
+                .image_2d = IsImage2D(info.type),
+                .volume = info.props.is_volume,
+                .logic_op = logic_op,
+                .unordered_access = (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0,
+                .guest_view = guest_capabilities,
+                .transfer_view = transfer_capabilities,
+            };
+            if (!ExpandedSrgbImagePolicy::SupportsMultisample(use))
+                throw std::runtime_error(
+                    "D3D12 R8/RG8 sRGB MSAA requires a 2D single-mip image and confirmed guest/"
+                    "UINT-view load, RTV and exact sample-count support");
+        } else if ((flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
+                   !(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) {
+            throw std::runtime_error(
+                "D3D12 device lacks sRGB render-target support for expanded R8/RG8 images");
+        }
+    }
     if (logic_op) {
-        GetLogicOpFormat(ConvertFormat(info.pixel_format));
+        GetLogicOpFormat(ConvertFormat(info.pixel_format),
+                         GetLogicOpPackedFormat(info.pixel_format));
         format = view_format;
     }
     const bool promoted_depth = has_stencil && info.pixel_format == vk::Format::eD16UnormS8Uint;
     DXGI_FORMAT dsv_format = view_format;
+    if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && IsPackedFloatStorage(view_format) &&
+        (multisampled ||
+         !SupportsPackedFloatStorage(device->Device(), view_format, info.props.is_volume, false)))
+        throw std::runtime_error("D3D12 device cannot allocate a packed-float storage image");
     if (info.props.is_depth && !has_stencil) {
         if (view_format == DXGI_FORMAT_D16_UNORM)
             format = DXGI_FORMAT_R16_TYPELESS;
@@ -447,38 +1650,46 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
             format = DXGI_FORMAT_R32_TYPELESS;
     }
     if (!info.props.is_depth && !multisampled && !logic_op) {
-        switch (PresentationFormat(format)) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM:
-            format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
-            break;
-        case DXGI_FORMAT_B8G8R8A8_UNORM:
-            format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
-            break;
-        case DXGI_FORMAT_B8G8R8X8_UNORM:
-            format = DXGI_FORMAT_B8G8R8X8_TYPELESS;
-            break;
-        default:
-            break;
+        if (IsExpandedRgb96Format(info.pixel_format) &&
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                                       &support, sizeof(support)));
+            if (!(support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET))
+                throw std::runtime_error("D3D12 RGB96 carrier format is not renderable");
         }
+        format = TypelessFormat(format);
     }
-    DXGI_FORMAT resource_format = format;
-    DXGI_FORMAT depth_footprint = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT stencil_footprint = DXGI_FORMAT_UNKNOWN;
     if (has_stencil) {
-        if (view_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
-            resource_format = DXGI_FORMAT_R32G8X24_TYPELESS;
-            depth_footprint = DXGI_FORMAT_R32_TYPELESS;
-            stencil_footprint = DXGI_FORMAT_R8_TYPELESS;
-        } else if (view_format == DXGI_FORMAT_D24_UNORM_S8_UINT && !multisampled) {
-            resource_format = DXGI_FORMAT_R24G8_TYPELESS;
-            depth_footprint = DXGI_FORMAT_R32_TYPELESS;
-            stencil_footprint = DXGI_FORMAT_R8_TYPELESS;
-        } else {
-            throw std::runtime_error("Guest stencil format has no D3D12 mapping");
-        }
+        const auto supported = [&](DXGI_FORMAT candidate) {
+            const auto [entry, inserted] =
+                depth_stencil_support.try_emplace({candidate, info.num_samples}, false);
+            if (inserted)
+                entry->second =
+                    SupportsPlanarDepthStencil(device->Device(), candidate, info.num_samples);
+            return entry->second;
+        };
+        // Like Vulkan, D16S8 can use either a wider UNORM or a float depth backing.
+        // Stencil-only attachments can also use either family. Do not demote
+        // a guest D32 float depth plane to 24-bit UNORM.
+        if ((promoted_depth || !has_depth) && !supported(view_format))
+            view_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        if (!supported(view_format))
+            throw std::runtime_error("Guest depth/stencil format or sample count is unsupported");
         dsv_format = view_format;
-        format = resource_format;
+        format = TypelessFormat(dsv_format);
         flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    }
+    if (info.props.is_depth) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT format_support{dsv_format};
+        winrt::check_hresult(device->Device()->CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT, &format_support, sizeof(format_support)));
+        constexpr auto required_support =
+            D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL;
+        if ((format_support.Support1 & required_support) != required_support) {
+            throw std::runtime_error(
+                "D3D12 device lacks texture/DSV support for guest depth format");
+        }
     }
     MsaaFormat msaa_format{};
     if (multisampled) {
@@ -487,11 +1698,13 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
             layer_count * info.num_samples > 2048)
             throw std::runtime_error("Invalid D3D12 multisample image dimensions or UAV usage");
         msaa_format = GetMsaaFormat(view_format, info.props.is_depth);
-        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{view_format, info.num_samples};
-        winrt::check_hresult(device->Device()->CheckFeatureSupport(
-            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
-        if (!quality.NumQualityLevels)
-            throw std::runtime_error("Guest sample count is unsupported for this D3D12 format");
+        if (!packed_msaa_sample_count_checked && !has_stencil) {
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{view_format, info.num_samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
+            if (!quality.NumQualityLevels)
+                throw std::runtime_error("Guest sample count is unsupported for this D3D12 format");
+        }
         flags |= info.props.is_depth ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                                      : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         format = msaa_format.resource;
@@ -508,8 +1721,10 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
                          info.size.height,      info.pitch,        info.resources.levels,
                          info.resources.layers, u64(format),       u64(flags),
                          u64(info.tile_mode),   info.bank_swizzle, u64(info.alt_tile)};
-    key.insert(key.end(), {base_layer, layer_count, u64(logic_op), logic_mask});
-    if (logic_op)
+    key.insert(key.end(),
+               {base_layer, layer_count, u64(logic_op), logic_mask, u64(packed_a2_snorm_output)});
+    if (logic_op || packed_a2_snorm_output || IsCpuPackedConversionFormat(info.pixel_format) ||
+        IsExpandedSrgbFormat(info.pixel_format) || IsExpandedRgb96Format(info.pixel_format))
         key.push_back(u64(info.pixel_format));
     key.insert(key.end(), {info.size.depth, u64(info.type), info.props.is_volume});
     key.insert(key.end(), {info.num_samples, u64(view_format)});
@@ -525,6 +1740,13 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
         key.insert(key.end(), {layout.size, layout.pitch, layout.height, layout.offset});
     }
     key.push_back(u64(info.micro_tiled_mips));
+    key.push_back((IsCpuPackedConversionFormat(info.pixel_format) ||
+                   IsExpandedRgb96Format(info.pixel_format) ||
+                   IsExpandedSrgbFormat(info.pixel_format))
+                      ? u64(info.pixel_format)
+                      : 0);
+    key.insert(key.end(), {info.num_bits, u64(info.array_mode), info.props.is_tiled,
+                           info.props.is_block, info.props.is_pow2, info.props.is_depth});
     auto found = images.find(key);
     if (persistent) {
         const auto priority = [](const Image& image) {
@@ -541,12 +1763,14 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
             other[view_format_key] = 0;
             const auto description = candidate->second->Native()->GetDesc();
             const DXGI_FORMAT candidate_view_format =
-                candidate->second->logic_op ? DXGI_FORMAT_R32G32B32A32_UINT
-                                            : ConvertFormat(candidate->second->info.pixel_format);
+                candidate->second->logic_op || candidate->second->packed_a2_snorm_output
+                    ? DXGI_FORMAT_R32G32B32A32_UINT
+                    : ConvertImageFormat(candidate->second->info.pixel_format);
             const bool format_compatible =
                 CompatibleImageViews(description.Format, candidate_view_format, view_format);
             if (other == compatible &&
                 candidate->second->info.props.is_depth == info.props.is_depth &&
+                (info.props.is_depth || MatchesColorEncoding(candidate->second->info, info)) &&
                 (description.Flags & flags) == flags && format_compatible &&
                 (found == images.end() ||
                  priority(*candidate->second) > priority(*found->second))) {
@@ -554,18 +1778,93 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
             }
         }
     }
+    Image* migration_source{};
+    const auto same_backing_start = [&](VAddr to, ResourceCache::Identity to_id, VAddr from,
+                                        u64 from_size) {
+        if (to == from)
+            return true;
+        if (!to_id.physical || !canonicalize)
+            return false;
+        try {
+            const auto origin = canonicalize(from, from_size);
+            return origin.physical && origin.address == to_id.address;
+        } catch (const std::runtime_error&) {
+            // Fragmented or stale mappings must use normal cache synchronization.
+            return false;
+        }
+    };
+    const auto same_primary_backing = [&](const Image& other) {
+        return same_backing_start(info.guest_address, identity, other.info.guest_address,
+                                  other.info.guest_size);
+    };
+    const bool destination_dirty =
+        found != images.end() && (found->second->written || found->second->stencil_written);
+    if (persistent && migrate_image && !logic_op && !packed_a2_snorm_output && has_depth &&
+        !destination_dirty) {
+        for (const auto& [other_key, other] : images) {
+            if (!(other->written || other->stencil_written) ||
+                (!Overlaps(*other, info.guest_address, info.guest_size) &&
+                 !Overlaps(*other, info.stencil_addr, info.stencil_size)))
+                continue;
+            const bool same_layers =
+                other->base_layer == base_layer && other->native_layers == layer_count;
+            const bool whole_allocations = !other->base_layer && !base_layer &&
+                                           other->native_layers == other->info.resources.layers &&
+                                           layer_count == info.resources.layers;
+            const bool color_depth =
+                same_layers && MatchesColorDepthAlias(other->info, info, format);
+            const bool color_msaa_depth = same_layers &&
+                                          (MatchesColorMsaaDepthLayout(other->info, info) ||
+                                           MatchesColorMsaaDepthLayout(info, other->info)) &&
+                                          same_primary_backing(*other);
+            const bool array_volume = whole_allocations &&
+                                      MatchesVolumeAliasPrefix(other->info, info) &&
+                                      same_primary_backing(*other);
+            const bool contained_layers =
+                other->base_layer >= base_layer &&
+                u64(other->base_layer) + other->native_layers <= u64(base_layer) + layer_count;
+            const bool same_color_storage = contained_layers &&
+                                            MatchesColorStoragePrefix(other->info, info) &&
+                                            same_primary_backing(*other);
+            const bool same_depth_storage =
+                contained_layers && other->has_depth && other->has_stencil == has_stencil &&
+                MatchesDepthStencilStorage(other->info, info) && same_primary_backing(*other) &&
+                (!has_stencil ||
+                 same_backing_start(info.stencil_addr, stencil_identity, other->info.stencil_addr,
+                                    other->info.stencil_size));
+            if (migration_source || other->logic_op || other->packed_a2_snorm_output ||
+                !other->resident || other->cpu_dirty || other->download_requested ||
+                other->invalidate_after_download ||
+                (!color_msaa_depth && other->Native()->GetDesc().Format != format) ||
+                (!same_depth_storage &&
+                 (!other->written || other->stencil_written ||
+                  (!color_depth && !color_msaa_depth && !array_volume && !same_color_storage)))) {
+                migration_source = nullptr;
+                break;
+            }
+            migration_source = other.get();
+        }
+        if (migration_source)
+            migration_source->batch = batch;
+    }
     if (persistent) {
         for (auto& [other_key, other] : images)
-            if ((found == images.end() || other.get() != found->second.get()) &&
+            if (other.get() != migration_source &&
+                (found == images.end() || other.get() != found->second.get()) &&
                 (Overlaps(*other, info.guest_address, info.guest_size) ||
                  Overlaps(*other, info.stencil_addr, info.stencil_size)))
                 Synchronize(*other);
     }
+    const auto finish_migration = [&](Image& destination) -> Image& {
+        if (migration_source && !migrate_image(*migration_source, destination))
+            Synchronize(*migration_source);
+        return destination;
+    };
     if (found != images.end()) {
         found->second->batch = batch;
         found->second->age = ++age;
         found->second->info = info;
-        return *found->second;
+        return finish_migration(*found->second);
     }
     D3D12_RESOURCE_DESC desc{};
     const bool one_dimensional =
@@ -584,6 +1883,7 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     auto result = std::make_unique<Image>();
     result->info = info;
     result->logic_op = logic_op;
+    result->packed_a2_snorm_output = packed_a2_snorm_output;
     result->logic_mask = logic_mask;
     result->base_layer = base_layer;
     result->native_layers = layer_count;
@@ -591,8 +1891,6 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     result->has_depth = has_depth;
     result->promoted_depth = promoted_depth;
     result->dsv_format = has_stencil ? dsv_format : DXGI_FORMAT_UNKNOWN;
-    result->depth_footprint_format = depth_footprint;
-    result->stencil_footprint_format = stencil_footprint;
     D3D12_RESOURCE_DESC staging = desc;
     if (info.props.is_depth && !has_stencil)
         staging.Format = view_format;
@@ -621,19 +1919,15 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
         result->stencil_footprints.resize(plane_count);
         result->stencil_rows.resize(plane_count);
         result->stencil_row_bytes.resize(plane_count);
+        // Query native plane footprints instead of fabricating unrelated texture descs.
+        // Each plane owns its own staging buffer and starts at byte zero.
         if (has_depth) {
-            D3D12_RESOURCE_DESC depth_staging = desc;
-            depth_staging.Format = depth_footprint;
-            depth_staging.Flags = D3D12_RESOURCE_FLAG_NONE;
-            device->Device()->GetCopyableFootprints(&depth_staging, 0, plane_count, 0,
+            device->Device()->GetCopyableFootprints(&desc, 0, plane_count, 0,
                                                     result->footprints.data(), result->rows.data(),
                                                     result->row_bytes.data(), &bytes);
         }
-        D3D12_RESOURCE_DESC stencil_staging = desc;
-        stencil_staging.Format = stencil_footprint;
-        stencil_staging.Flags = D3D12_RESOURCE_FLAG_NONE;
         device->Device()->GetCopyableFootprints(
-            &stencil_staging, 0, plane_count, 0, result->stencil_footprints.data(),
+            &desc, plane_count, plane_count, 0, result->stencil_footprints.data(),
             result->stencil_rows.data(), result->stencil_row_bytes.data(), &stencil_bytes);
     } else if (has_stencil) {
         result->footprints.resize(has_depth ? count : 0);
@@ -731,7 +2025,7 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     native_bytes += output.allocation_bytes;
     cpu_bytes +=
         (has_depth ? u64(info.guest_size) * 2 : 0) + (has_stencil ? u64(info.stencil_size) * 2 : 0);
-    return output;
+    return finish_migration(output);
 }
 void ImageCache::EnsureSpace(u64 required, u64 cpu_required, bool inserting) {
     const auto exceeds_budget = [&] {
@@ -769,6 +2063,10 @@ void ImageCache::EnsureStaging(Image& image, bool download) {
 }
 void ImageCache::Barrier(Image& image, ID3D12GraphicsCommandList* commands,
                          D3D12_RESOURCE_STATES state) {
+    if (image.has_stencil && image.state != image.stencil_state) {
+        BarrierDepthStencilPlanes(image, commands, state, state);
+        return;
+    }
     if (image.msaa && image.info.props.is_depth)
         SetSamplePositions(commands, image.info.num_samples, image.sample_positions);
     if (image.state == state) {
@@ -785,15 +2083,88 @@ void ImageCache::Barrier(Image& image, ID3D12GraphicsCommandList* commands,
     barrier.Transition = {image.Native(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, image.state,
                           state};
     commands->ResourceBarrier(1, &barrier);
-    image.state = state;
+    image.state = image.stencil_state = state;
 }
+void ImageCache::BarrierDepthStencilPlanes(Image& image, ID3D12GraphicsCommandList* commands,
+                                           D3D12_RESOURCE_STATES depth_state,
+                                           D3D12_RESOURCE_STATES stencil_state) {
+    if (!image.has_stencil)
+        throw std::runtime_error("D3D12 split barriers require a depth/stencil image");
+    if (image.state == image.stencil_state && depth_state == stencil_state) {
+        Barrier(image, commands, depth_state);
+        return;
+    }
+    // Subsequent draws and transitions out of a depth state must use the
+    // sample pattern that generated the current depth contents.
+    if (image.msaa)
+        SetSamplePositions(commands, image.info.num_samples, image.sample_positions);
+
+    const auto desc = image.Native()->GetDesc();
+    const UINT plane_stride = UINT(desc.MipLevels) * desc.DepthOrArraySize;
+    std::array<D3D12_RESOURCE_BARRIER, 32> transitions{};
+    UINT count = 0;
+    const auto emit = [&](UINT plane, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (before == after)
+            return;
+        for (UINT i = 0; i < plane_stride; ++i) {
+            auto& barrier = transitions[count++];
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {image.Native(), plane * plane_stride + i, before, after};
+            if (count == transitions.size()) {
+                commands->ResourceBarrier(count, transitions.data());
+                count = 0;
+            }
+        }
+    };
+    emit(0, image.state, depth_state);
+    emit(1, image.stencil_state, stencil_state);
+    if (count)
+        commands->ResourceBarrier(count, transitions.data());
+    image.state = depth_state;
+    image.stencil_state = stencil_state;
+}
+namespace {
+// Depth-buffer register descriptors retain the unaligned pitch in the guest layout even
+// when allocation sizing used ImageSizeLinearAligned. Use the storage pitch for row copies.
+VideoCore::MipInfo DepthTransferLayout(const VideoCore::ImageInfo& info, u32 mip) {
+    const auto declared = info.mips_layout[mip];
+    if (!info.num_bits || info.props.is_tiled || info.resources.levels != 1 ||
+        info.props.is_volume || info.props.is_pow2)
+        return declared;
+    const auto [pitch, height, slice_bytes] = VideoCore::ImageSizeLinearAligned(
+        info.pitch, info.size.height, info.num_bits, info.num_samples);
+    if (slice_bytes * info.resources.layers == declared.size)
+        return {declared.size, pitch, height, declared.offset};
+    return declared;
+}
+} // namespace
+
 void ImageCache::CopyRows(Image& image, void* data, bool upload) {
     auto& linear = !image.info.props.is_tiled && !image.has_stencil ? image.guest : image.linear;
+    const bool expanded_srgb = IsExpandedSrgbFormat(image.info.pixel_format);
+    const auto expanded_srgb_format = image.info.pixel_format == vk::Format::eR8Srgb
+                                          ? ExpandedSrgbImageFormat::Format::R8
+                                          : ExpandedSrgbImageFormat::Format::R8G8;
+    const bool expanded_rgb96 = IsExpandedRgb96Format(image.info.pixel_format);
+    const bool packed_r5 = IsPackedR5G5B5A1(image.info.pixel_format);
+    const bool expanded_a2 = IsExpandedA2B10G10R10(image.info.pixel_format);
+    const bool packed_conversion = packed_r5 || expanded_a2;
+    const bool expanded_snorm = image.info.pixel_format == vk::Format::eA2B10G10R10SnormPack32;
+    if (expanded_snorm && !upload && !image.logic_op && !image.packed_a2_snorm_output)
+        throw std::runtime_error(
+            "D3D12 A2B10G10R10 SNORM readback is lossy because guest negative endpoints alias");
+    const u32 expanded_guest_bytes = image.info.num_bits / 8;
     const auto logic_format =
-        image.logic_op ? GetLogicOpFormat(ConvertFormat(image.info.pixel_format)) : LogicOpFormat{};
+        image.logic_op ? GetLogicOpFormat(ConvertFormat(image.info.pixel_format),
+                                          GetLogicOpPackedFormat(image.info.pixel_format))
+                       : LogicOpFormat{};
+    const bool guest_depth24 =
+        image.has_stencil && image.info.pixel_format == vk::Format::eD24UnormS8Uint;
+    const bool native_depth24 = image.dsv_format == DXGI_FORMAT_D24_UNORM_S8_UINT && !image.msaa;
     u64 mip_offset{};
     for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
-        const auto& layout = image.info.mips_layout[mip];
+        const auto layout = image.info.props.is_depth ? DepthTransferLayout(image.info, mip)
+                                                      : image.info.mips_layout[mip];
         const u64 pitch =
             (image.info.props.is_block ? std::max<u32>((layout.pitch + 3) / 4, 1) : layout.pitch) *
             (image.info.num_bits / 8);
@@ -802,11 +2173,28 @@ void ImageCache::CopyRows(Image& image, void* data, bool upload) {
         for (u32 layer = 0; layer < image.native_layers * image.info.num_samples; ++layer) {
             const u32 subresource = mip + layer * image.info.resources.levels;
             const auto& footprint = image.footprints[subresource];
-            const u64 guest_row_bytes = image.logic_op
-                                            ? u64(footprint.Footprint.Width) * logic_format.bytes
-                                            : image.row_bytes[subresource];
-            if (guest_row_bytes > pitch || image.rows[subresource] > height)
+            const u64 guest_row_bytes =
+                (expanded_srgb || expanded_rgb96 || packed_conversion ||
+                 image.packed_a2_snorm_output)
+                    ? u64(footprint.Footprint.Width) * expanded_guest_bytes
+                : image.promoted_depth ? u64(footprint.Footprint.Width) * sizeof(u16)
+                : image.logic_op       ? u64(footprint.Footprint.Width) * logic_format.bytes
+                                       : image.row_bytes[subresource];
+            const u64 expanded_host_row_bytes = u64(footprint.Footprint.Width) * 4;
+            const u64 rgb96_host_row_bytes = u64(footprint.Footprint.Width) * 16;
+            const u64 packed_host_row_bytes = u64(footprint.Footprint.Width) * (packed_r5 ? 2 : 16);
+            if (guest_row_bytes > pitch || image.rows[subresource] > height ||
+                (guest_depth24 && image.info.num_bits != 32) ||
+                (image.promoted_depth && image.info.num_bits != 16) ||
+                ((guest_depth24 || image.promoted_depth) &&
+                 image.row_bytes[subresource] != u64(footprint.Footprint.Width) * sizeof(u32)))
                 throw std::runtime_error("D3D12 footprint exceeds guest mip layout");
+            if (expanded_srgb && expanded_host_row_bytes > footprint.Footprint.RowPitch)
+                throw std::runtime_error("D3D12 expanded sRGB row exceeds host footprint");
+            if (expanded_rgb96 && rgb96_host_row_bytes > footprint.Footprint.RowPitch)
+                throw std::runtime_error("D3D12 expanded RGB96 row exceeds host footprint");
+            if (packed_conversion && packed_host_row_bytes > footprint.Footprint.RowPitch)
+                throw std::runtime_error("D3D12 packed-format row exceeds host footprint");
             for (u32 slice = 0; slice < footprint.Footprint.Depth; ++slice) {
                 for (u32 row = 0; row < image.rows[subresource]; ++row) {
                     const u64 guest_offset =
@@ -821,15 +2209,128 @@ void ImageCache::CopyRows(Image& image, void* data, bool upload) {
                         static_cast<u8*>(data) + footprint.Offset +
                         (slice * image.rows[subresource] + row) * footprint.Footprint.RowPitch;
                     if (image.logic_op) {
-                        for (u32 x = 0; x < footprint.Footprint.Width; ++x)
-                            CopyLogicOpTexel(logic_format, guest + u64(x) * logic_format.bytes,
-                                             host + u64(x) * 16, upload, image.logic_mask);
+                        const u32 logic_guest_texel_bytes =
+                            IsExpandedA2B10G10R10(image.info.pixel_format) ? 4 : logic_format.bytes;
+                        for (u32 x = 0; x < footprint.Footprint.Width; ++x) {
+                            auto* guest_texel = guest + u64(x) * logic_guest_texel_bytes;
+                            auto* host_texel = host + u64(x) * 16;
+                            if (image.info.pixel_format == vk::Format::eA2B10G10R10SintPack32) {
+                                PackedImageFormat::CopyA2B10G10R10SintLogicOpTexel(
+                                    guest_texel, host_texel, upload, image.logic_mask);
+                            } else if (image.info.pixel_format ==
+                                       vk::Format::eA2B10G10R10SnormPack32) {
+                                PackedImageFormat::CopyA2B10G10R10SnormLogicOpTexel(
+                                    guest_texel, host_texel, upload, image.logic_mask);
+                            } else {
+                                CopyLogicOpTexel(logic_format, guest_texel, host_texel, upload,
+                                                 image.logic_mask);
+                            }
+                        }
+                    } else if (guest_depth24 || image.promoted_depth) {
+                        constexpr u32 MaxD24 = 0x00ffffffu;
+                        constexpr u32 MaxD16 = 0x0000ffffu;
+                        const u32 guest_stride = image.promoted_depth ? sizeof(u16) : sizeof(u32);
+                        const u32 guest_max = image.promoted_depth ? MaxD16 : MaxD24;
+                        for (u32 x = 0; x < footprint.Footprint.Width; ++x) {
+                            auto* guest_depth = guest + u64(x) * guest_stride;
+                            auto* native_depth = host + u64(x) * sizeof(u32);
+                            if (upload) {
+                                u32 raw{};
+                                std::memcpy(&raw, guest_depth, guest_stride);
+                                raw &= guest_max;
+                                if (native_depth24) {
+                                    const u32 encoded =
+                                        u32((u64(raw) * MaxD24 + guest_max / 2) / guest_max);
+                                    std::memcpy(native_depth, &encoded, sizeof(encoded));
+                                } else {
+                                    const float normalized = float(double(raw) / guest_max);
+                                    std::memcpy(native_depth, &normalized, sizeof(normalized));
+                                }
+                            } else {
+                                u32 raw{};
+                                if (native_depth24) {
+                                    u32 encoded{};
+                                    std::memcpy(&encoded, native_depth, sizeof(encoded));
+                                    raw = u32((u64(encoded & MaxD24) * guest_max + MaxD24 / 2) /
+                                              MaxD24);
+                                } else {
+                                    float depth{};
+                                    std::memcpy(&depth, native_depth, sizeof(depth));
+                                    const double value = std::isnan(depth) ? 0.0 : double(depth);
+                                    raw = u32(std::clamp(value, 0.0, 1.0) * guest_max + 0.5);
+                                }
+                                if (guest_depth24) {
+                                    u32 previous{};
+                                    std::memcpy(&previous, guest_depth, sizeof(previous));
+                                    raw |= previous & ~MaxD24;
+                                }
+                                std::memcpy(guest_depth, &raw, guest_stride);
+                            }
+                        }
+                    } else if (expanded_srgb) {
+                        if (upload) {
+                            for (u32 x = 0; x < footprint.Footprint.Width; ++x)
+                                ExpandedSrgbImageFormat::ExpandTexel(
+                                    guest + u64(x) * expanded_guest_bytes, host + u64(x) * 4,
+                                    expanded_srgb_format);
+                        } else {
+                            for (u32 x = 0; x < footprint.Footprint.Width; ++x)
+                                ExpandedSrgbImageFormat::ContractTexel(
+                                    host + u64(x) * 4, guest + u64(x) * expanded_guest_bytes,
+                                    expanded_srgb_format);
+                        }
+                    } else if (expanded_rgb96) {
+                        const auto kind = Rgb96NumberKind(image.info.pixel_format);
+                        for (u32 x = 0; x < footprint.Footprint.Width; ++x) {
+                            if (upload) {
+                                std::array<u32, 3> rgb{};
+                                std::memcpy(rgb.data(), guest + u64(x) * 12, 12);
+                                const auto rgba = Rgb96ImageFormat::ExpandToRgba32(rgb, kind);
+                                std::memcpy(host + u64(x) * 16, rgba.data(), 16);
+                            } else {
+                                std::array<u32, 4> rgba{};
+                                std::memcpy(rgba.data(), host + u64(x) * 16, 16);
+                                const auto rgb = Rgb96ImageFormat::ContractToRgb96(rgba);
+                                std::memcpy(guest + u64(x) * 12, rgb.data(), 12);
+                            }
+                        }
+                    } else if (packed_conversion) {
+                        for (u32 x = 0; x < footprint.Footprint.Width; ++x) {
+                            if (packed_r5) {
+                                u16 value;
+                                std::memcpy(&value, (upload ? guest : host) + u64(x) * 2, 2);
+                                value = upload ? PackedImageFormat::R5G5B5A1ToB5G5R5A1(value)
+                                               : PackedImageFormat::B5G5R5A1ToR5G5B5A1(value);
+                                std::memcpy((upload ? host : guest) + u64(x) * 2, &value, 2);
+                            } else if (expanded_snorm && image.packed_a2_snorm_output) {
+                                PackedImageFormat::CopyA2B10G10R10SnormLogicOpTexel(
+                                    guest + u64(x) * 4, host + u64(x) * 16, upload,
+                                    image.logic_mask);
+                            } else if (expanded_snorm) {
+                                u32 value;
+                                std::memcpy(&value, guest + u64(x) * 4, 4);
+                                const auto texel = PackedImageFormat::UnpackA2B10G10R10Snorm(value);
+                                std::memcpy(host + u64(x) * 16, &texel, sizeof(texel));
+                            } else if (upload) {
+                                u32 value;
+                                std::memcpy(&value, guest + u64(x) * 4, 4);
+                                const auto texel = PackedImageFormat::UnpackA2B10G10R10Sint(value);
+                                std::memcpy(host + u64(x) * 16, &texel, sizeof(texel));
+                            } else {
+                                PackedImageFormat::A2B10G10R10SintTexel texel;
+                                std::memcpy(&texel, host + u64(x) * 16, sizeof(texel));
+                                const u32 value = PackedImageFormat::PackA2B10G10R10Sint(texel);
+                                std::memcpy(guest + u64(x) * 4, &value, 4);
+                            }
+                        }
                     } else if (image.info.pixel_format == vk::Format::eB4G4R4A4UnormPack16) {
                         for (u32 x = 0; x < footprint.Footprint.Width; ++x) {
                             u16 value;
                             std::memcpy(&value, (upload ? guest : host) + x * 2, 2);
-                            value = ((value & 0xf) << 12) | ((value & 0xf0) << 4) |
-                                    ((value & 0xf00) >> 4) | ((value & 0xf000) >> 12);
+                            value = upload ? PackedImageFormat::ToDxgi16(
+                                                 value, PackedImageFormat::Format16::B4G4R4A4)
+                                           : PackedImageFormat::FromDxgi16(
+                                                 value, PackedImageFormat::Format16::B4G4R4A4);
                             std::memcpy((upload ? host : guest) + x * 2, &value, 2);
                         }
                     } else {
@@ -844,23 +2345,26 @@ void ImageCache::CopyRows(Image& image, void* data, bool upload) {
 }
 namespace {
 Profile profile;
+VideoCore::ImageInfo StencilImageInfo(const VideoCore::ImageInfo& info);
+
 void CopyStencilRows(ImageCache::Image& image, void* data, bool upload) {
-    u64 mip_offset{};
-    for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
-        const auto& layout = image.info.mips_layout[mip];
+    const auto info = StencilImageInfo(image.info);
+    for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+        const auto& layout = info.mips_layout[mip];
         const u64 pitch = layout.pitch;
         const u64 height = layout.height;
         for (u32 layer = 0; layer < image.native_layers * image.info.num_samples; ++layer) {
             const u32 subresource = mip + layer * image.info.resources.levels;
             const auto& footprint = image.stencil_footprints[subresource];
-            if (image.stencil_row_bytes[subresource] > pitch ||
+            if (image.stencil_row_bytes[subresource] != footprint.Footprint.Width ||
+                image.stencil_row_bytes[subresource] > pitch ||
                 image.stencil_rows[subresource] > height)
                 throw std::runtime_error("D3D12 footprint exceeds guest mip layout");
             for (u32 slice = 0; slice < footprint.Footprint.Depth; ++slice) {
                 for (u32 row = 0; row < image.stencil_rows[subresource]; ++row) {
                     const u64 guest_offset =
-                        mip_offset +
-                        (image.base_layer * image.info.num_samples + layer + slice) * pitch *
+                        layout.offset +
+                        (u64(image.base_layer) * info.num_samples + layer + slice) * pitch *
                             height +
                         row * pitch;
                     if (guest_offset + image.stencil_row_bytes[subresource] >
@@ -875,22 +2379,27 @@ void CopyStencilRows(ImageCache::Image& image, void* data, bool upload) {
                 }
             }
         }
-        mip_offset += image.info.stencil_size / image.native_layers;
     }
 }
-u32 DepthSubresource(u32 mip, u32 layer, u32 levels) {
-    return mip + layer * levels;
-}
+u32 DepthSubresource(u32 mip, u32 layer, u32 levels) { return mip + layer * levels; }
 VideoCore::ImageInfo StencilImageInfo(const VideoCore::ImageInfo& info) {
     VideoCore::ImageInfo stencil_info = info;
     stencil_info.num_bits = 8;
     stencil_info.guest_size = info.stencil_size;
     stencil_info.props.is_block = 0;
-    const u32 depth_bytes = std::max<u32>(info.num_bits / 8, 1);
-    for (u32 mip = 0; mip < info.resources.levels; ++mip) {
-        auto& layout = stencil_info.mips_layout[mip];
-        layout.size /= depth_bytes;
-        layout.offset /= depth_bytes;
+    if (info.resources.levels != 1 || info.props.is_volume)
+        throw std::runtime_error("Unsupported D3D12 guest stencil layout");
+    auto& layout = stencil_info.mips_layout[0];
+    if (!info.props.is_tiled) {
+        const auto [pitch, height, slice_bytes] =
+            VideoCore::ImageSizeLinearAligned(info.pitch, info.size.height, 8, info.num_samples);
+        if (slice_bytes * info.resources.layers != info.stencil_size)
+            throw std::runtime_error("D3D12 linear stencil allocation does not match its pitch");
+        layout = {info.stencil_size, pitch, height, 0};
+    } else {
+        // A tiled S8 surface keeps the register dimensions but owns its own bytes.
+        layout.size = info.stencil_size;
+        layout.offset = 0;
     }
     return stencil_info;
 }
@@ -920,9 +2429,8 @@ void ImageCache::Upload(Image& image, ID3D12GraphicsCommandList* commands, VAddr
     bool gpu_detile{};
     const auto entries = TilingRuntime::Entries(image.info, image.footprints, image.base_layer);
     const bool gpu_supported = tilizer &&
-                               (image.info.props.is_tiled || image.logic_op || image.msaa ||
-                                image.info.pixel_format == vk::Format::eB4G4R4A4UnormPack16) &&
-                               TilingRuntime::Supported(image.info, entries.size()) &&
+                               !(image.msaa && IsPackedRgb16Format(image.info.pixel_format)) &&
+                               SupportsGpuTransferFormat(image) && PrefersGpuTransfer(image) &&
                                tilizer->CanRecord(image.info, entries, false);
     ProfileSample(profile, "upload_read", 128, [&] {
         if (persistent && gpu_supported) {
@@ -975,8 +2483,9 @@ void ImageCache::Upload(Image& image, ID3D12GraphicsCommandList* commands, VAddr
                         image.info.props.is_depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
                                                   : D3D12_RESOURCE_STATE_RENDER_TARGET);
                 transfers.Record(commands, image.Native(), *image.msaa,
-                                 image.logic_op ? DXGI_FORMAT_R32G32B32A32_UINT
-                                                : ConvertFormat(image.info.pixel_format),
+                                 image.logic_op || image.packed_a2_snorm_output
+                                     ? DXGI_FORMAT_R32G32B32A32_UINT
+                                     : ConvertImageFormat(image.info.pixel_format),
                                  image.info.props.is_depth, true);
             }
         });
@@ -1003,8 +2512,9 @@ void ImageCache::Upload(Image& image, ID3D12GraphicsCommandList* commands, VAddr
                     image.info.props.is_depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE
                                               : D3D12_RESOURCE_STATE_RENDER_TARGET);
             transfers.Record(commands, image.Native(), *image.msaa,
-                             image.logic_op ? DXGI_FORMAT_R32G32B32A32_UINT
-                                            : ConvertFormat(image.info.pixel_format),
+                             image.logic_op || image.packed_a2_snorm_output
+                                 ? DXGI_FORMAT_R32G32B32A32_UINT
+                                 : ConvertImageFormat(image.info.pixel_format),
                              image.info.props.is_depth, true);
         }
     });
@@ -1016,8 +2526,6 @@ void ImageCache::UploadStencil(Image& image, ID3D12GraphicsCommandList* commands
         stencil_read_address ? stencil_read_address : image.info.stencil_addr;
     bool depth_changed = false;
     bool stencil_changed = false;
-    std::vector<u8> depth_float_bytes;
-    const u8* depth_linear_bytes = nullptr;
     if (image.has_depth) {
         std::vector<u8> guest(image.info.guest_size);
         read(depth_source, guest);
@@ -1026,18 +2534,6 @@ void ImageCache::UploadStencil(Image& image, ID3D12GraphicsCommandList* commands
             image.guest = std::move(guest);
             image.linear.resize(image.guest.size());
             VideoCore::ConvertTiling(image.guest, image.linear, image.info, false);
-        }
-        if (image.promoted_depth) {
-            const size_t pixels = image.info.stencil_size;
-            depth_float_bytes.resize(pixels * 4);
-            const auto* src = reinterpret_cast<const u16*>(image.linear.data());
-            auto* dst = reinterpret_cast<float*>(depth_float_bytes.data());
-            for (size_t i = 0; i < pixels; ++i) {
-                dst[i] = float(src[i]) * (1.f / 65535.f);
-            }
-            depth_linear_bytes = depth_float_bytes.data();
-        } else {
-            depth_linear_bytes = image.linear.data();
         }
     }
     if (image.has_stencil) {
@@ -1060,29 +2556,7 @@ void ImageCache::UploadStencil(Image& image, ID3D12GraphicsCommandList* commands
     if (image.has_depth && depth_changed) {
         void* mapped;
         winrt::check_hresult(image.upload->Map(0, &empty, &mapped));
-        if (image.promoted_depth) {
-            u64 mip_offset = 0;
-            for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
-                const auto& layout = image.info.mips_layout[mip];
-                const u64 pitch = layout.pitch * 4;
-                for (u32 layer = 0; layer < image.native_layers; ++layer) {
-                    const u32 subresource = mip + layer * image.info.resources.levels;
-                    const auto& footprint = image.footprints[subresource];
-                    for (u32 row = 0; row < image.rows[subresource]; ++row) {
-                        const u64 guest_offset =
-                            mip_offset + (image.base_layer + layer) * pitch * layout.height +
-                            row * pitch;
-                        auto* guest = depth_float_bytes.data() + guest_offset;
-                        auto* host = static_cast<u8*>(mapped) + footprint.Offset +
-                                     row * footprint.Footprint.RowPitch;
-                        std::memcpy(host, guest, image.row_bytes[subresource]);
-                    }
-                }
-                mip_offset += image.info.stencil_size * 4 / image.native_layers;
-            }
-        } else {
-            CopyRows(image, mapped, true);
-        }
+        CopyRows(image, mapped, true);
         image.upload->Unmap(0, nullptr);
     }
     if (image.has_stencil && stencil_changed) {
@@ -1091,7 +2565,9 @@ void ImageCache::UploadStencil(Image& image, ID3D12GraphicsCommandList* commands
         CopyStencilRows(image, mapped, true);
         image.stencil_upload->Unmap(0, nullptr);
     }
-    Barrier(image, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    BarrierDepthStencilPlanes(
+        image, commands, depth_changed ? D3D12_RESOURCE_STATE_COPY_DEST : image.state,
+        stencil_changed ? D3D12_RESOURCE_STATE_COPY_DEST : image.stencil_state);
     const u32 levels = image.info.resources.levels;
     for (u32 layer = 0; layer < image.native_layers; ++layer) {
         if (image.has_depth && depth_changed) {
@@ -1149,38 +2625,12 @@ void ImageCache::UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* comm
     if (!depth_changed && !stencil_changed) {
         return;
     }
-    std::vector<u8> depth_float_bytes;
-    if (image.has_depth && image.promoted_depth && depth_changed) {
-        depth_float_bytes.resize(image.info.stencil_size * 4);
-        const auto* src = reinterpret_cast<const u16*>(image.linear.data());
-        auto* dst = reinterpret_cast<float*>(depth_float_bytes.data());
-        for (size_t i = 0; i < image.info.stencil_size; ++i) {
-            dst[i] = float(src[i]) * (1.f / 65535.f);
-        }
-    }
     EnsureStaging(image, false);
     const D3D12_RANGE empty{0, 0};
-    const auto& layout = image.info.mips_layout[0];
     if (image.has_depth && depth_changed) {
         void* mapped;
         winrt::check_hresult(image.upload->Map(0, &empty, &mapped));
-        if (image.promoted_depth) {
-            const u64 pitch = u64(layout.pitch) * 4;
-            for (u32 ls = 0; ls < image.native_layers * image.info.num_samples; ++ls) {
-                const auto& footprint = image.footprints[ls];
-                for (u32 row = 0; row < image.rows[ls]; ++row) {
-                    const u64 guest_offset =
-                        (image.base_layer * image.info.num_samples + ls) * pitch * layout.height +
-                        row * pitch;
-                    auto* guest = depth_float_bytes.data() + guest_offset;
-                    auto* host = static_cast<u8*>(mapped) + footprint.Offset +
-                                 row * footprint.Footprint.RowPitch;
-                    std::memcpy(host, guest, image.row_bytes[ls]);
-                }
-            }
-        } else {
-            CopyRows(image, mapped, true);
-        }
+        CopyRows(image, mapped, true);
         image.upload->Unmap(0, nullptr);
     }
     if (image.has_stencil && stencil_changed) {
@@ -1189,8 +2639,10 @@ void ImageCache::UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* comm
         CopyStencilRows(image, mapped, true);
         image.stencil_upload->Unmap(0, nullptr);
     }
-    MsaaTransfer::Barrier(*image.msaa, commands, D3D12_RESOURCE_STATE_COPY_DEST);
-    MsaaTransfer::StencilBarrier(*image.msaa, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (depth_changed)
+        MsaaTransfer::Barrier(*image.msaa, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (stencil_changed)
+        MsaaTransfer::StencilBarrier(*image.msaa, commands, D3D12_RESOURCE_STATE_COPY_DEST);
     for (u32 ls = 0; ls < image.native_layers * image.info.num_samples; ++ls) {
         if (image.has_depth && depth_changed) {
             D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
@@ -1213,13 +2665,14 @@ void ImageCache::UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* comm
             commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
         }
     }
-    SetSamplePositions(commands, image.info.num_samples, image.sample_positions);
-    Barrier(image, commands, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (image.has_depth && depth_changed) {
-        transfers.Record(commands, image.Native(), *image.msaa,
-                         ConvertFormat(image.info.pixel_format), true, true);
+        BarrierDepthStencilPlanes(image, commands, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                  D3D12_RESOURCE_STATE_DEPTH_READ);
+        transfers.Record(commands, image.Native(), *image.msaa, image.dsv_format, true, true);
     }
     if (image.has_stencil && stencil_changed) {
+        BarrierDepthStencilPlanes(image, commands, D3D12_RESOURCE_STATE_DEPTH_READ,
+                                  D3D12_RESOURCE_STATE_DEPTH_WRITE);
         transfers.RecordStencil(commands, image.Native(), *image.msaa, image.dsv_format, true);
     }
 }
@@ -1257,40 +2710,7 @@ void ImageCache::CommitStencilDownloads(Image& image) {
         VideoCore::ConvertTiling(image.guest, image.linear, image.info, false);
         void* mapped;
         winrt::check_hresult(image.readback->Map(0, nullptr, &mapped));
-        if (image.promoted_depth) {
-            std::vector<u8> float_bytes(image.info.stencil_size * 4);
-            const auto* depth = reinterpret_cast<const u16*>(image.linear.data());
-            auto* initial = reinterpret_cast<float*>(float_bytes.data());
-            for (size_t i = 0; i < image.info.stencil_size; ++i)
-                initial[i] = float(depth[i]) * (1.f / 65535.f);
-            u64 mip_offset = 0;
-            for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
-                const auto& layout = image.info.mips_layout[mip];
-                const u64 pitch = layout.pitch * 4;
-                for (u32 layer = 0; layer < image.native_layers; ++layer) {
-                    const u32 subresource = mip + layer * image.info.resources.levels;
-                    const auto& footprint = image.footprints[subresource];
-                    for (u32 row = 0; row < image.rows[subresource]; ++row) {
-                        const u64 guest_offset =
-                            mip_offset + (image.base_layer + layer) * pitch * layout.height +
-                            row * pitch;
-                        auto* guest = float_bytes.data() + guest_offset;
-                        auto* host = static_cast<u8*>(mapped) + footprint.Offset +
-                                     row * footprint.Footprint.RowPitch;
-                        std::memcpy(guest, host, image.row_bytes[subresource]);
-                    }
-                }
-                mip_offset += image.info.stencil_size * 4 / image.native_layers;
-            }
-            const auto* src = reinterpret_cast<const float*>(float_bytes.data());
-            auto* dst = reinterpret_cast<u16*>(image.linear.data());
-            for (size_t i = 0; i < image.info.stencil_size; ++i) {
-                const float clamped = std::clamp(src[i], 0.f, 1.f);
-                dst[i] = u16(clamped * 65535.f + 0.5f);
-            }
-        } else {
-            CopyRows(image, mapped, false);
-        }
+        CopyRows(image, mapped, false);
         const D3D12_RANGE empty{0, 0};
         image.readback->Unmap(0, &empty);
         VideoCore::ConvertTiling(image.linear, image.guest, image.info, true);
@@ -1315,11 +2735,13 @@ void ImageCache::CommitStencilDownloads(Image& image) {
 }
 void ImageCache::PrepareMsaaStencilDownloads(Image& image, ID3D12GraphicsCommandList* commands) {
     EnsureStaging(image, true);
-    Barrier(image, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    BarrierDepthStencilPlanes(
+        image, commands,
+        image.has_depth && image.written ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : image.state,
+        image.stencil_written ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : image.stencil_state);
     SetSamplePositions(commands, 1, {});
     if (image.has_depth && image.written) {
-        transfers.Record(commands, image.Native(), *image.msaa,
-                         ConvertFormat(image.info.pixel_format), true, false);
+        transfers.Record(commands, image.Native(), *image.msaa, image.dsv_format, true, false);
     }
     if (image.has_stencil && image.stencil_written) {
         transfers.RecordStencil(commands, image.Native(), *image.msaa, image.dsv_format, false);
@@ -1359,35 +2781,7 @@ void ImageCache::CommitMsaaStencilDownloads(Image& image) {
         VideoCore::ConvertTiling(image.guest, image.linear, image.info, false);
         void* mapped;
         winrt::check_hresult(image.readback->Map(0, nullptr, &mapped));
-        if (image.promoted_depth) {
-            std::vector<u8> float_bytes(image.info.stencil_size * 4);
-            const auto* depth = reinterpret_cast<const u16*>(image.linear.data());
-            auto* initial = reinterpret_cast<float*>(float_bytes.data());
-            for (size_t i = 0; i < image.info.stencil_size; ++i)
-                initial[i] = float(depth[i]) * (1.f / 65535.f);
-            const auto& layout = image.info.mips_layout[0];
-            const u64 pitch = u64(layout.pitch) * 4;
-            for (u32 ls = 0; ls < image.native_layers * image.info.num_samples; ++ls) {
-                const auto& footprint = image.footprints[ls];
-                for (u32 row = 0; row < image.rows[ls]; ++row) {
-                    const u64 guest_offset =
-                        (image.base_layer * image.info.num_samples + ls) * pitch * layout.height +
-                        row * pitch;
-                    auto* guest = float_bytes.data() + guest_offset;
-                    auto* host = static_cast<u8*>(mapped) + footprint.Offset +
-                                 row * footprint.Footprint.RowPitch;
-                    std::memcpy(guest, host, image.row_bytes[ls]);
-                }
-            }
-            const auto* src = reinterpret_cast<const float*>(float_bytes.data());
-            auto* dst = reinterpret_cast<u16*>(image.linear.data());
-            for (size_t i = 0; i < image.info.stencil_size; ++i) {
-                const float clamped = std::clamp(src[i], 0.f, 1.f);
-                dst[i] = u16(clamped * 65535.f + 0.5f);
-            }
-        } else {
-            CopyRows(image, mapped, false);
-        }
+        CopyRows(image, mapped, false);
         const D3D12_RANGE empty{0, 0};
         image.readback->Unmap(0, &empty);
         VideoCore::ConvertTiling(image.linear, image.guest, image.info, true);
@@ -1442,7 +2836,12 @@ void ImageCache::PrepareDownloads(ID3D12GraphicsCommandList* commands) {
                 if (image->msaa)
                     PrepareMsaaStencilDownloads(*image, commands);
                 else {
-                    Barrier(*image, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    BarrierDepthStencilPlanes(
+                        *image, commands,
+                        image->written && image->has_depth ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                                           : image->state,
+                        image->stencil_written ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                               : image->stencil_state);
                     PrepareStencilDownloads(*image, commands);
                 }
             }
@@ -1451,18 +2850,17 @@ void ImageCache::PrepareDownloads(ID3D12GraphicsCommandList* commands) {
                 Barrier(*image, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 SetSamplePositions(commands, 1, {});
                 transfers.Record(commands, image->Native(), *image->msaa,
-                                 image->logic_op ? DXGI_FORMAT_R32G32B32A32_UINT
-                                                 : ConvertFormat(image->info.pixel_format),
+                                 image->logic_op || image->packed_a2_snorm_output
+                                     ? DXGI_FORMAT_R32G32B32A32_UINT
+                                     : ConvertImageFormat(image->info.pixel_format),
                                  image->info.props.is_depth, false);
                 MsaaTransfer::Barrier(*image->msaa, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
             } else
                 Barrier(*image, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
             const auto entries =
                 TilingRuntime::Entries(image->info, image->footprints, image->base_layer);
-            if (tilizer &&
-                (image->info.props.is_tiled || image->logic_op || image->msaa ||
-                 image->info.pixel_format == vk::Format::eB4G4R4A4UnormPack16) &&
-                TilingRuntime::Supported(image->info, entries.size()) &&
+            if (tilizer && !(image->msaa && IsPackedRgb16Format(image->info.pixel_format)) &&
+                SupportsGpuTransferFormat(*image) && PrefersGpuTransfer(*image) &&
                 tilizer->CanRecord(image->info, entries, true)) {
                 image->gpu_tiled = true;
                 const TilingRuntime::Reader reader =
@@ -1495,55 +2893,672 @@ void ImageCache::PrepareDownloads(ID3D12GraphicsCommandList* commands) {
         }
     }
 }
+void ImageCache::RecordColorMsaaDepthAlias(Image& source, Image& destination,
+                                           ID3D12GraphicsCommandList* commands,
+                                           ID3D12Resource* color_intermediate) {
+    const bool to_depth = destination.info.props.is_depth;
+    auto& depth = to_depth ? destination : source;
+    auto& color = to_depth ? source : destination;
+    Barrier(source, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (to_depth)
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    else if (!color_intermediate)
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    auto* target = color_intermediate ? color_intermediate : color.Native();
+    transfers.RecordColorMsaaDepthAlias(commands, target, depth.Native(), *depth.msaa,
+                                        ConvertImageFormat(color.info.pixel_format), to_depth);
+}
+
 void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsCommandList* commands,
-                         ID3D12Resource* fmask) {
+                         u32 first_source_layer, ID3D12Resource* fmask) {
+    const u32 layers = destination.native_layers;
     const bool multisampled = bool(source.msaa);
+    const bool a2_sint_msaa_resolve =
+        multisampled && IsImage2D(source.info.type) && !source.info.props.is_volume &&
+        source.info.pixel_format == vk::Format::eA2B10G10R10SintPack32 && !fmask;
+    const bool expanded_srgb_msaa_resolve =
+        multisampled && IsExpandedSrgbFormat(source.info.pixel_format) && !fmask;
+    const bool expanded_srgb_fmask_resolve =
+        multisampled && IsExpandedSrgbFormat(source.info.pixel_format) && fmask;
+    if (!multisampled && source.info.pixel_format == vk::Format::eA2B10G10R10SnormPack32)
+        throw std::runtime_error(
+            "D3D12 A2B10G10R10 SNORM copy cannot preserve the original packed values");
+    if (multisampled && IsExpandedRgb96Format(source.info.pixel_format) &&
+        (source.info.pixel_format != vk::Format::eR32G32B32Sfloat || fmask))
+        throw std::runtime_error(
+            "D3D12 RGB96 multisample resolve is supported only for FLOAT without FMASK");
+    if (multisampled && ((IsExpandedSrgbFormat(source.info.pixel_format) &&
+                          !expanded_srgb_msaa_resolve && !expanded_srgb_fmask_resolve) ||
+                         (IsCpuPackedConversionFormat(source.info.pixel_format) &&
+                          !IsPackedRgb16Format(source.info.pixel_format) && !a2_sint_msaa_resolve)))
+        throw std::runtime_error(
+            "D3D12 converted packed/sRGB formats do not have a verified MSAA resolve path");
+    const bool same_extent = source.info.size.width == destination.info.size.width &&
+                             source.info.size.height == destination.info.size.height;
+    // Vulkan ResolveImage and this D3D12 path copy only the volume slice at z=0.
+    const bool same_copy_shape = ImageCopyFormatPolicy::CanCopyResolveShape(
+        source.info.type == destination.info.type, source.info.props.is_volume,
+        destination.info.props.is_volume, source.info.size.depth, destination.info.size.depth);
+    const ResolveRegionPolicy::Extent2D source_extent{source.info.size.width,
+                                                      source.info.size.height};
+    const ResolveRegionPolicy::Extent2D destination_extent{destination.info.size.width,
+                                                           destination.info.size.height};
+    const bool contained_single_sample_copy =
+        !multisampled && !source.info.props.is_volume && !destination.info.props.is_volume &&
+        source.info.type == destination.info.type &&
+        (source.info.props.is_block && destination.info.props.is_block
+             ? ResolveRegionPolicy::CanCopySourceBlockExtentToDestination(source_extent,
+                                                                          destination_extent, 4, 4)
+             : !source.info.props.is_block && !destination.info.props.is_block &&
+                   ResolveRegionPolicy::CanCopySourceExtentToDestination(source_extent,
+                                                                         destination_extent));
+    const auto source_format = source.info.pixel_format;
+    const auto destination_format = destination.info.pixel_format;
+    const auto source_family = DirectCopyFormatFamily(source_format);
+    const auto destination_family = DirectCopyFormatFamily(destination_format);
+    const auto size_compatible_texel_bytes =
+        ImageCopyFormatPolicy::SizeCompatibleTexelBytes(source_family, destination_family);
+    const auto size_compatible_block_bytes =
+        ImageCopyFormatPolicy::SizeCompatibleBlockBytes(source_family, destination_family);
+    const auto size_compatible_block_texel_bytes =
+        ImageCopyFormatPolicy::SizeCompatibleBlockTexelBytes(source_family, destination_family);
+    const bool same_size_compatible_block_grid =
+        source.info.props.is_block != destination.info.props.is_block &&
+        (source.info.props.is_block
+             ? ResolveRegionPolicy::HasSameBlockGrid(source_extent, destination_extent, 4, 4)
+             : ResolveRegionPolicy::HasSameBlockGrid(destination_extent, source_extent, 4, 4));
+    const bool size_compatible_buffer_copy =
+        IsImage2D(source.info.type) && IsImage2D(destination.info.type) &&
+        !source.info.props.is_volume && !destination.info.props.is_volume &&
+        !source.info.props.is_block && !destination.info.props.is_block &&
+        ImageCopyFormatPolicy::AllowsSizeCompatibleBufferCopy(!multisampled, same_extent,
+                                                              source_format != destination_format,
+                                                              source_family, destination_family);
+    const bool size_compatible_block_copy =
+        IsImage2D(source.info.type) && IsImage2D(destination.info.type) &&
+        !source.info.props.is_volume && !destination.info.props.is_volume &&
+        ImageCopyFormatPolicy::AllowsSizeCompatibleBlockCopy(
+            !multisampled, same_extent, source.info.props.is_block, destination.info.props.is_block,
+            source_family, destination_family);
+    const bool partial_size_compatible_buffer_copy =
+        !same_extent && IsImage2D(source.info.type) && IsImage2D(destination.info.type) &&
+        !source.info.props.is_volume && !destination.info.props.is_volume &&
+        !source.info.props.is_block && !destination.info.props.is_block &&
+        ImageCopyFormatPolicy::AllowsPartialSizeCompatibleBufferCopy(
+            !multisampled,
+            ResolveRegionPolicy::CanCopySourceExtentToDestination(source_extent,
+                                                                  destination_extent),
+            source_format != destination_format, source_family, destination_family);
+    const bool partial_block_buffer_copy =
+        !same_extent && same_copy_shape && IsImage2D(source.info.type) &&
+        IsImage2D(destination.info.type) && !source.info.props.is_volume &&
+        !destination.info.props.is_volume &&
+        ImageCopyFormatPolicy::AllowsPartialBlockCopy(
+            !multisampled,
+            ResolveRegionPolicy::CanCopySourceBlockExtentToDestination(source_extent,
+                                                                       destination_extent, 4, 4),
+            source.info.props.is_block, destination.info.props.is_block, source_family,
+            destination_family);
+    const bool size_compatible_block_texel_copy =
+        IsImage2D(source.info.type) && IsImage2D(destination.info.type) &&
+        !source.info.props.is_volume && !destination.info.props.is_volume &&
+        ImageCopyFormatPolicy::AllowsSizeCompatibleBlockTexelCopy(
+            !multisampled, same_size_compatible_block_grid, source_format != destination_format,
+            source.info.props.is_block, destination.info.props.is_block, source_family,
+            destination_family);
+    const bool compatible_formats =
+        source_format == destination_format ||
+        (same_copy_shape && (ImageCopyFormatPolicy::AllowsSameFamilyCopy(
+                                 !multisampled, source_format != destination_format, source_family,
+                                 destination_family) ||
+                             size_compatible_buffer_copy || size_compatible_block_copy ||
+                             partial_size_compatible_buffer_copy || partial_block_buffer_copy ||
+                             size_compatible_block_texel_copy));
+    const bool contained_multisample_resolve =
+        multisampled && IsImage2D(source.info.type) && IsImage2D(destination.info.type) &&
+        !source.info.props.is_volume && !destination.info.props.is_volume &&
+        !source.info.props.is_block && !destination.info.props.is_block &&
+        ResolveRegionPolicy::CanCopySourceExtentToDestination(
+            {source.info.size.width, source.info.size.height},
+            {destination.info.size.width, destination.info.size.height});
     if (destination.msaa || (fmask && !multisampled) ||
-        (multisampled && destination.info.props.is_volume) || source.info.props.is_depth ||
-        destination.info.props.is_depth || source.info.size.width != destination.info.size.width ||
-        source.info.size.height != destination.info.size.height ||
-        source.native_layers != destination.native_layers ||
-        source.info.pixel_format != destination.info.pixel_format)
+        (multisampled && (!IsImage2D(source.info.type) || source.info.props.is_volume ||
+                          destination.info.props.is_volume)) ||
+        source.info.props.is_depth || destination.info.props.is_depth ||
+        (!same_extent && !contained_single_sample_copy && !contained_multisample_resolve &&
+         !size_compatible_block_texel_copy) ||
+        first_source_layer >= source.native_layers || !layers ||
+        layers > source.native_layers - first_source_layer || !compatible_formats)
         throw std::runtime_error("Invalid D3D12 color resolve or copy source or destination");
-    const DXGI_FORMAT format = ConvertFormat(source.info.pixel_format);
+    if (source.Native() == destination.Native())
+        return;
+    const DXGI_FORMAT format = ConvertImageFormat(source.info.pixel_format);
+    bool shader_resolve =
+        multisampled && (fmask || (IsIntegerResolveFormat(format) && !a2_sint_msaa_resolve));
     if (multisampled) {
         D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
         winrt::check_hresult(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
                                                                    &support, sizeof(support)));
-        const auto required = fmask ? D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
-                                    : D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
-        if (!(support.Support1 & required))
+        shader_resolve |=
+            source.info.resources.levels != destination.info.resources.levels ||
+            source.native_layers != layers ||
+            source.Native()->GetDesc().Width != destination.Native()->GetDesc().Width ||
+            source.Native()->GetDesc().Height != destination.Native()->GetDesc().Height ||
+            (!a2_sint_msaa_resolve &&
+             !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE));
+        const auto required =
+            (shader_resolve || expanded_srgb_msaa_resolve)
+                ? D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
+                : (a2_sint_msaa_resolve ? 0u : D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE);
+        if (required && !(support.Support1 & required))
             throw std::runtime_error("D3D12 format does not support multisample color resolve");
+        if (expanded_srgb_msaa_resolve || expanded_srgb_fmask_resolve) {
+            const u32 samples = source.Native()->GetDesc().SampleDesc.Count;
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{format, samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
+            const D3D12_RESOURCE_DESC source_desc = source.Native()->GetDesc();
+            const D3D12_RESOURCE_DESC destination_desc = destination.Native()->GetDesc();
+            const ExpandedSrgbImagePolicy::DeviceSupport source_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = quality.NumQualityLevels != 0,
+            };
+            const ExpandedSrgbImagePolicy::DeviceSupport destination_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+            };
+            const auto srgb_format = source.info.pixel_format == vk::Format::eR8Srgb
+                                         ? ExpandedSrgbImageFormat::Format::R8
+                                         : ExpandedSrgbImageFormat::Format::R8G8;
+            const ExpandedSrgbImagePolicy::SrgbResolveUse use{
+                .format = srgb_format,
+                .guest_bits = source.info.num_bits,
+                .samples = samples,
+                .mip_levels = source.info.resources.levels,
+                .image_2d = IsImage2D(source.info.type),
+                .volume = source.info.props.is_volume,
+                .has_fmask = fmask != nullptr,
+                .source_srv_enabled =
+                    (source_desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0,
+                .destination_rtv_enabled =
+                    (destination_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0,
+                .source_view = source_capabilities,
+                .destination_view = destination_capabilities,
+            };
+            const bool supported = fmask ? ExpandedSrgbImagePolicy::SupportsFmaskResolve(use)
+                                         : ExpandedSrgbImagePolicy::SupportsResolve(use);
+            if (!supported)
+                throw std::runtime_error(
+                    "D3D12 device or resources lack verified sRGB multisample shader-resolve "
+                    "capabilities");
+        }
+        if (IsPackedRgb16Format(source.info.pixel_format)) {
+            const u32 samples = source.Native()->GetDesc().SampleDesc.Count;
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS quality{format, samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &quality, sizeof(quality)));
+            const PackedImageCapabilities::DeviceSupport capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .multisample_resolve =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) != 0,
+                .sample_count_supported = quality.NumQualityLevels != 0,
+            };
+            const auto usage = fmask ? PackedImageCapabilities::Usage::MultisampleTransfer
+                                     : PackedImageCapabilities::Usage::MultisampleResolve;
+            if (!PackedImageCapabilities::Supports(capabilities, usage))
+                throw std::runtime_error(
+                    "D3D12 device lacks the requested packed RGB16 multisample resolve "
+                    "capability");
+        } else if (a2_sint_msaa_resolve) {
+            const u32 samples = source.Native()->GetDesc().SampleDesc.Count;
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS signed_quality{format, samples};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, &signed_quality, sizeof(signed_quality)));
+
+            const DXGI_FORMAT transfer_format = GetMsaaFormat(format, false).transfer;
+            D3D12_FEATURE_DATA_FORMAT_SUPPORT transfer_support{transfer_format};
+            winrt::check_hresult(device->Device()->CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT, &transfer_support, sizeof(transfer_support)));
+            D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS transfer_quality{transfer_format,
+                                                                           samples};
+            winrt::check_hresult(
+                device->Device()->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                                                      &transfer_quality, sizeof(transfer_quality)));
+
+            const PackedImageCapabilities::DeviceSupport signed_capabilities{
+                .texture_2d = (support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .render_target = (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_render_target =
+                    (support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) != 0,
+                .sample_count_supported = signed_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::DeviceSupport transfer_capabilities{
+                .texture_2d = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) != 0,
+                .shader_load = (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0,
+                .render_target =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0,
+                .multisample_load =
+                    (transfer_support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD) != 0,
+                .sample_count_supported = transfer_quality.NumQualityLevels != 0,
+            };
+            const PackedImageCapabilities::A2SintMultisampleResolveUse use{
+                .format_is_a2_sint = source.info.pixel_format == vk::Format::eA2B10G10R10SintPack32,
+                .has_fmask = fmask != nullptr,
+                .samples = samples,
+                .signed_view = signed_capabilities,
+                .transfer_view = transfer_capabilities,
+            };
+            if (!PackedImageCapabilities::CanUseA2SintMultisampleResolve(use))
+                throw std::runtime_error(
+                    "D3D12 device lacks A2 SINT sample-zero resolve capabilities or requested "
+                    "sample-count quality");
+        }
     }
     Upload(source, commands);
     Upload(destination, commands);
-    if (fmask) {
+    if (shader_resolve) {
         Barrier(source, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Barrier(destination, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        SetSamplePositions(commands, 1, {});
         transfers.RecordResolve(commands, source.Native(), destination.Native(), *source.msaa,
                                 fmask, format, source.info.size.width, source.info.size.height,
-                                source.native_layers);
+                                first_source_layer, layers);
+    } else if (expanded_srgb_msaa_resolve) {
+        Barrier(source, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transfers.RecordSrgbResolve(commands, source.Native(), destination.Native(), *source.msaa,
+                                    format, source.info.size.width, source.info.size.height,
+                                    first_source_layer, layers);
+    } else if (a2_sint_msaa_resolve) {
+        Barrier(source, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        SetSamplePositions(commands, 1, {});
+        transfers.Record(commands, source.Native(), *source.msaa, format, false, false);
+        MsaaTransfer::Barrier(*source.msaa, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+        const u32 samples = source.Native()->GetDesc().SampleDesc.Count;
+        const D3D12_BOX source_region{0, 0, 0, source.info.size.width, source.info.size.height, 1};
+        const D3D12_BOX* source_box = same_extent ? nullptr : &source_region;
+        for (u32 layer = 0; layer < layers; ++layer) {
+            D3D12_TEXTURE_COPY_LOCATION source_location{};
+            source_location.pResource = source.msaa->planes.Get();
+            source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            source_location.SubresourceIndex =
+                PackedImageCapabilities::A2SintSampleZeroPlaneSubresource(
+                    first_source_layer + layer, samples);
+            D3D12_TEXTURE_COPY_LOCATION destination_location{};
+            destination_location.pResource = destination.Native();
+            destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            destination_location.SubresourceIndex =
+                DepthSubresource(0, layer, destination.info.resources.levels);
+            commands->CopyTextureRegion(&destination_location, 0, 0, 0, &source_location,
+                                        source_box);
+        }
     } else if (multisampled) {
         Barrier(source, commands, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-        Barrier(destination, commands, D3D12_RESOURCE_STATE_RESOLVE_DEST);
-        for (u32 layer = 0; layer < source.native_layers; ++layer) {
-            commands->ResolveSubresource(
-                destination.Native(), DepthSubresource(0, layer, destination.info.resources.levels),
-                source.Native(), DepthSubresource(0, layer, source.info.resources.levels), format);
+        if (same_extent) {
+            Barrier(destination, commands, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            for (u32 layer = 0; layer < layers; ++layer) {
+                commands->ResolveSubresource(
+                    destination.Native(),
+                    DepthSubresource(0, layer, destination.info.resources.levels), source.Native(),
+                    DepthSubresource(0, first_source_layer + layer, source.info.resources.levels),
+                    format);
+            }
+        } else {
+            ReclaimResolveScratch();
+            auto scratch_desc = source.Native()->GetDesc();
+            if (scratch_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                scratch_desc.Width != source.info.size.width ||
+                scratch_desc.Height != source.info.size.height ||
+                scratch_desc.DepthOrArraySize != source.native_layers ||
+                scratch_desc.MipLevels != source.info.resources.levels ||
+                scratch_desc.SampleDesc.Count <= 1)
+                throw std::runtime_error("Invalid D3D12 MSAA resolve scratch description");
+            scratch_desc.SampleDesc.Count = 1;
+            scratch_desc.SampleDesc.Quality = 0;
+            D3D12Resource scratch;
+            winrt::check_hresult(allocator.CreateTexture2D(
+                scratch_desc, D3D12_RESOURCE_STATE_RESOLVE_DEST, scratch));
+            auto* scratch_native = scratch.Get();
+            pending_resolve_scratch.push_back(std::move(scratch));
+            for (u32 layer = 0; layer < layers; ++layer) {
+                commands->ResolveSubresource(
+                    scratch_native,
+                    DepthSubresource(0, first_source_layer + layer, source.info.resources.levels),
+                    source.Native(),
+                    DepthSubresource(0, first_source_layer + layer, source.info.resources.levels),
+                    format);
+            }
+            D3D12_RESOURCE_BARRIER scratch_barrier{};
+            scratch_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            scratch_barrier.Transition = {scratch_native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                          D3D12_RESOURCE_STATE_RESOLVE_DEST,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE};
+            commands->ResourceBarrier(1, &scratch_barrier);
+            Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+            const D3D12_BOX source_region{0, 0, 0, source.info.size.width, source.info.size.height,
+                                          1};
+            for (u32 layer = 0; layer < layers; ++layer) {
+                D3D12_TEXTURE_COPY_LOCATION source_location{};
+                source_location.pResource = scratch_native;
+                source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                source_location.SubresourceIndex =
+                    DepthSubresource(0, first_source_layer + layer, source.info.resources.levels);
+                D3D12_TEXTURE_COPY_LOCATION destination_location{};
+                destination_location.pResource = destination.Native();
+                destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                destination_location.SubresourceIndex =
+                    DepthSubresource(0, layer, destination.info.resources.levels);
+                commands->CopyTextureRegion(&destination_location, 0, 0, 0, &source_location,
+                                            &source_region);
+            }
         }
-    } else {
+    } else if (partial_size_compatible_buffer_copy || partial_block_buffer_copy ||
+               size_compatible_block_texel_copy) {
+        const auto source_desc = source.Native()->GetDesc();
+        const auto destination_desc = destination.Native()->GetDesc();
+        if (source.info.num_samples != 1 || destination.info.num_samples != 1 ||
+            source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            destination_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            source_desc.Width != source.info.size.width ||
+            destination_desc.Width != destination.info.size.width ||
+            source_desc.Height != source.info.size.height ||
+            destination_desc.Height != destination.info.size.height ||
+            source_desc.DepthOrArraySize != source.native_layers ||
+            destination_desc.DepthOrArraySize != destination.native_layers ||
+            source_desc.MipLevels != source.info.resources.levels ||
+            destination_desc.MipLevels != destination.info.resources.levels ||
+            source_desc.SampleDesc.Count != 1 || destination_desc.SampleDesc.Count != 1 ||
+            source_desc.SampleDesc.Quality != 0 || destination_desc.SampleDesc.Quality != 0 ||
+            !CompatibleTypelessView(source_desc.Format, ConvertImageFormat(source_format)) ||
+            !CompatibleTypelessView(destination_desc.Format,
+                                    ConvertImageFormat(destination_format)) ||
+            source_desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+            destination_desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
+            throw std::runtime_error("Invalid D3D12 raw image copy description");
+
+        const bool block_copy = partial_block_buffer_copy;
+        const bool source_block_units =
+            block_copy || (size_compatible_block_texel_copy && source.info.props.is_block);
+        const bool destination_block_units =
+            block_copy || (size_compatible_block_texel_copy && destination.info.props.is_block);
+        const UINT64 bytes_per_copy_unit =
+            block_copy ? ImageCopyFormatPolicy::BlockBytesPerBlock(source_family)
+            : size_compatible_block_texel_copy ? size_compatible_block_texel_bytes
+                                               : size_compatible_texel_bytes;
+        if (!bytes_per_copy_unit)
+            throw std::runtime_error("Missing D3D12 raw image copy unit size");
+        const UINT64 source_units_per_row =
+            source_block_units ? (UINT64(source.info.size.width) + 3) / 4 : source.info.size.width;
+        const UINT64 destination_units_per_row = destination_block_units
+                                                     ? (UINT64(destination.info.size.width) + 3) / 4
+                                                     : destination.info.size.width;
+        const UINT64 expected_source_rows = source_block_units
+                                                ? (UINT64(source.info.size.height) + 3) / 4
+                                                : source.info.size.height;
+        const UINT64 expected_destination_rows =
+            destination_block_units ? (UINT64(destination.info.size.height) + 3) / 4
+                                    : destination.info.size.height;
+        const UINT64 expected_source_row_bytes = source_units_per_row * bytes_per_copy_unit;
+        const UINT64 expected_destination_row_bytes =
+            destination_units_per_row * bytes_per_copy_unit;
+        const UINT64 copy_row_bytes = expected_source_row_bytes;
+        if (size_compatible_block_texel_copy &&
+            (source_units_per_row != destination_units_per_row ||
+             expected_source_rows != expected_destination_rows ||
+             expected_source_row_bytes != expected_destination_row_bytes))
+            throw std::runtime_error("Mismatched D3D12 block/texel copy units");
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT source_footprint{};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT destination_footprint{};
+        UINT source_rows{};
+        UINT destination_rows{};
+        UINT64 source_row_bytes{};
+        UINT64 destination_row_bytes{};
+        UINT64 source_total_bytes{};
+        UINT64 destination_total_bytes{};
+        device->Device()->GetCopyableFootprints(&source_desc, 0, 1, 0, &source_footprint,
+                                                &source_rows, &source_row_bytes,
+                                                &source_total_bytes);
+        device->Device()->GetCopyableFootprints(&destination_desc, 0, 1, 0, &destination_footprint,
+                                                &destination_rows, &destination_row_bytes,
+                                                &destination_total_bytes);
+        const UINT64 invalid_footprint = std::numeric_limits<UINT64>::max();
+        if (source_footprint.Offset != 0 || destination_footprint.Offset != 0 ||
+            source_footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0 ||
+            destination_footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0 ||
+            source_footprint.Footprint.Format != source_desc.Format ||
+            destination_footprint.Footprint.Format != destination_desc.Format ||
+            source_footprint.Footprint.Width != source.info.size.width ||
+            destination_footprint.Footprint.Width != destination.info.size.width ||
+            source_footprint.Footprint.Height != source.info.size.height ||
+            destination_footprint.Footprint.Height != destination.info.size.height ||
+            source_footprint.Footprint.Depth != 1 || destination_footprint.Footprint.Depth != 1 ||
+            source_footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 ||
+            destination_footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 ||
+            source_rows != expected_source_rows || destination_rows != expected_destination_rows ||
+            source_rows > destination_rows || source_row_bytes != expected_source_row_bytes ||
+            destination_row_bytes != expected_destination_row_bytes ||
+            (size_compatible_block_texel_copy && source_rows != destination_rows) ||
+            source_footprint.Footprint.RowPitch < source_row_bytes ||
+            destination_footprint.Footprint.RowPitch < destination_row_bytes ||
+            copy_row_bytes > destination_row_bytes || source_total_bytes == 0 ||
+            destination_total_bytes == 0 || source_total_bytes == invalid_footprint ||
+            destination_total_bytes == invalid_footprint)
+            throw std::runtime_error("Incompatible D3D12 raw image copy footprints");
+
+        ReclaimResolveScratch();
+        D3D12Resource source_scratch;
+        D3D12Resource destination_scratch;
+        winrt::check_hresult(allocator.CreateBuffer(source_total_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                                    source_scratch));
+        winrt::check_hresult(
+            allocator.CreateBuffer(destination_total_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                   D3D12_RESOURCE_STATE_COPY_DEST, destination_scratch));
+        auto* source_scratch_native = source_scratch.Get();
+        auto* destination_scratch_native = destination_scratch.Get();
+        pending_resolve_scratch.push_back(std::move(source_scratch));
+        pending_resolve_scratch.push_back(std::move(destination_scratch));
+        const auto transition_scratch = [commands](ID3D12Resource* resource,
+                                                   D3D12_RESOURCE_STATES before,
+                                                   D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+            commands->ResourceBarrier(1, &barrier);
+        };
         Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
-        const D3D12_BOX volume_slice{0, 0, 0, source.info.size.width, source.info.size.height, 1};
-        const D3D12_BOX* source_box =
-            source.info.props.is_volume || destination.info.props.is_volume ? &volume_slice
-                                                                            : nullptr;
-        for (u32 layer = 0; layer < source.native_layers; ++layer) {
+        for (u32 layer = 0; layer < layers; ++layer) {
+            if (layer != 0) {
+                transition_scratch(source_scratch_native, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+                transition_scratch(destination_scratch_native, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+                Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            } else {
+                Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            }
+
             D3D12_TEXTURE_COPY_LOCATION source_location{};
             source_location.pResource = source.Native();
             source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             source_location.SubresourceIndex =
-                DepthSubresource(0, layer, source.info.resources.levels);
+                DepthSubresource(0, first_source_layer + layer, source.info.resources.levels);
+            D3D12_TEXTURE_COPY_LOCATION source_buffer_location{};
+            source_buffer_location.pResource = source_scratch_native;
+            source_buffer_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            source_buffer_location.PlacedFootprint = source_footprint;
+            commands->CopyTextureRegion(&source_buffer_location, 0, 0, 0, &source_location,
+                                        nullptr);
+
+            D3D12_TEXTURE_COPY_LOCATION destination_location{};
+            destination_location.pResource = destination.Native();
+            destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            destination_location.SubresourceIndex =
+                DepthSubresource(0, layer, destination.info.resources.levels);
+            D3D12_TEXTURE_COPY_LOCATION destination_buffer_location{};
+            destination_buffer_location.pResource = destination_scratch_native;
+            destination_buffer_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            destination_buffer_location.PlacedFootprint = destination_footprint;
+            commands->CopyTextureRegion(&destination_buffer_location, 0, 0, 0,
+                                        &destination_location, nullptr);
+
+            transition_scratch(source_scratch_native, D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (UINT row = 0; row < source_rows; ++row) {
+                const UINT64 source_offset = UINT64(row) * source_footprint.Footprint.RowPitch;
+                const UINT64 destination_offset =
+                    UINT64(row) * destination_footprint.Footprint.RowPitch;
+                commands->CopyBufferRegion(destination_scratch_native, destination_offset,
+                                           source_scratch_native, source_offset, copy_row_bytes);
+            }
+            transition_scratch(destination_scratch_native, D3D12_RESOURCE_STATE_COPY_DEST,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+            commands->CopyTextureRegion(&destination_location, 0, 0, 0,
+                                        &destination_buffer_location, nullptr);
+        }
+    } else if (size_compatible_buffer_copy || size_compatible_block_copy) {
+        const auto source_desc = source.Native()->GetDesc();
+        const auto destination_desc = destination.Native()->GetDesc();
+        if (source.info.num_samples != 1 || destination.info.num_samples != 1 ||
+            source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            destination_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            source_desc.Width != source.info.size.width ||
+            destination_desc.Width != destination.info.size.width ||
+            source_desc.Height != source.info.size.height ||
+            destination_desc.Height != destination.info.size.height ||
+            source_desc.DepthOrArraySize != source.native_layers ||
+            destination_desc.DepthOrArraySize != destination.native_layers ||
+            source_desc.MipLevels != source.info.resources.levels ||
+            destination_desc.MipLevels != destination.info.resources.levels ||
+            source_desc.SampleDesc.Count != 1 || destination_desc.SampleDesc.Count != 1 ||
+            source_desc.SampleDesc.Quality != 0 || destination_desc.SampleDesc.Quality != 0 ||
+            !CompatibleTypelessView(source_desc.Format, ConvertImageFormat(source_format)) ||
+            !CompatibleTypelessView(destination_desc.Format,
+                                    ConvertImageFormat(destination_format)) ||
+            source_desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+            destination_desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN)
+            throw std::runtime_error("Invalid D3D12 size-compatible image copy description");
+
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT source_footprint{};
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT destination_footprint{};
+        const UINT64 bytes_per_copy_unit =
+            size_compatible_block_copy ? size_compatible_block_bytes : size_compatible_texel_bytes;
+        if (!bytes_per_copy_unit)
+            throw std::runtime_error("Missing D3D12 size-compatible image copy unit size");
+        const UINT64 copy_units_per_row = size_compatible_block_copy
+                                              ? (UINT64(source.info.size.width) + 3) / 4
+                                              : UINT64(source.info.size.width);
+        const UINT64 expected_rows = size_compatible_block_copy
+                                         ? (UINT64(source.info.size.height) + 3) / 4
+                                         : UINT64(source.info.size.height);
+        UINT source_rows{};
+        UINT destination_rows{};
+        UINT64 source_row_bytes{};
+        UINT64 destination_row_bytes{};
+        UINT64 source_total_bytes{};
+        UINT64 destination_total_bytes{};
+        device->Device()->GetCopyableFootprints(&source_desc, 0, 1, 0, &source_footprint,
+                                                &source_rows, &source_row_bytes,
+                                                &source_total_bytes);
+        device->Device()->GetCopyableFootprints(&destination_desc, 0, 1, 0, &destination_footprint,
+                                                &destination_rows, &destination_row_bytes,
+                                                &destination_total_bytes);
+        const UINT64 invalid_footprint = std::numeric_limits<UINT64>::max();
+        const UINT64 expected_row_bytes = copy_units_per_row * bytes_per_copy_unit;
+        if (source_footprint.Offset != 0 || destination_footprint.Offset != 0 ||
+            source_footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0 ||
+            destination_footprint.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT != 0 ||
+            source_footprint.Footprint.Format != source_desc.Format ||
+            destination_footprint.Footprint.Format != destination_desc.Format ||
+            source_footprint.Footprint.Width != destination_footprint.Footprint.Width ||
+            source_footprint.Footprint.Height != destination_footprint.Footprint.Height ||
+            source_footprint.Footprint.Depth != 1 || destination_footprint.Footprint.Depth != 1 ||
+            source_footprint.Footprint.RowPitch != destination_footprint.Footprint.RowPitch ||
+            source_footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 ||
+            destination_footprint.Footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT != 0 ||
+            source_footprint.Footprint.Width != source.info.size.width ||
+            source_footprint.Footprint.Height != source.info.size.height ||
+            source_rows != expected_rows || destination_rows != source_rows ||
+            source_row_bytes != expected_row_bytes || destination_row_bytes != source_row_bytes ||
+            source_footprint.Footprint.RowPitch < source_row_bytes ||
+            destination_footprint.Footprint.RowPitch < destination_row_bytes ||
+            source_total_bytes == 0 || source_total_bytes == invalid_footprint ||
+            destination_total_bytes != source_total_bytes)
+            throw std::runtime_error("Incompatible D3D12 size-compatible image copy footprints");
+
+        D3D12Resource scratch;
+        winrt::check_hresult(allocator.CreateBuffer(source_total_bytes, D3D12_HEAP_TYPE_DEFAULT,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, scratch));
+        auto* scratch_native = scratch.Get();
+        pending_resolve_scratch.push_back(std::move(scratch));
+        const auto transition_scratch = [commands, scratch_native](D3D12_RESOURCE_STATES before,
+                                                                   D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {scratch_native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before,
+                                  after};
+            commands->ResourceBarrier(1, &barrier);
+        };
+        Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+        for (u32 layer = 0; layer < layers; ++layer) {
+            D3D12_TEXTURE_COPY_LOCATION source_location{};
+            source_location.pResource = source.Native();
+            source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            source_location.SubresourceIndex =
+                DepthSubresource(0, first_source_layer + layer, source.info.resources.levels);
+            D3D12_TEXTURE_COPY_LOCATION source_buffer_location{};
+            source_buffer_location.pResource = scratch_native;
+            source_buffer_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            source_buffer_location.PlacedFootprint = source_footprint;
+            commands->CopyTextureRegion(&source_buffer_location, 0, 0, 0, &source_location,
+                                        nullptr);
+
+            transition_scratch(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION destination_location{};
+            destination_location.pResource = destination.Native();
+            destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            destination_location.SubresourceIndex =
+                DepthSubresource(0, layer, destination.info.resources.levels);
+            D3D12_TEXTURE_COPY_LOCATION destination_buffer_location{};
+            destination_buffer_location.pResource = scratch_native;
+            destination_buffer_location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            destination_buffer_location.PlacedFootprint = destination_footprint;
+            commands->CopyTextureRegion(&destination_location, 0, 0, 0,
+                                        &destination_buffer_location, nullptr);
+            if (layer + 1 < layers)
+                transition_scratch(D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+    } else {
+        Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+        const bool partial_source_region = source.info.size.width != destination.info.size.width ||
+                                           source.info.size.height != destination.info.size.height;
+        const D3D12_BOX source_region{0, 0, 0, source.info.size.width, source.info.size.height, 1};
+        const D3D12_BOX* source_box =
+            source.info.props.is_volume || destination.info.props.is_volume || partial_source_region
+                ? &source_region
+                : nullptr;
+        for (u32 layer = 0; layer < layers; ++layer) {
+            D3D12_TEXTURE_COPY_LOCATION source_location{};
+            source_location.pResource = source.Native();
+            source_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            source_location.SubresourceIndex =
+                DepthSubresource(0, first_source_layer + layer, source.info.resources.levels);
             D3D12_TEXTURE_COPY_LOCATION destination_location{};
             destination_location.pResource = destination.Native();
             destination_location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -1557,25 +3572,27 @@ void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsComman
 }
 void ImageCache::CopyDepthStencil(Image& source, Image& destination,
                                   ID3D12GraphicsCommandList* commands, bool copy_depth,
-                                  bool copy_stencil) {
+                                  bool copy_stencil, u32 first_source_layer) {
     if (!copy_depth && !copy_stencil)
         return;
     const auto source_desc = source.Native()->GetDesc();
     const auto destination_desc = destination.Native()->GetDesc();
     if (!source.info.props.is_depth || !destination.info.props.is_depth ||
-        source.info.pixel_format != destination.info.pixel_format ||
+        (copy_depth && (source.info.pixel_format != destination.info.pixel_format ||
+                        source.info.num_bits != destination.info.num_bits)) ||
         source.info.size.width != destination.info.size.width ||
         source.info.size.height != destination.info.size.height ||
         source.info.num_samples != destination.info.num_samples ||
         source.info.resources.levels != destination.info.resources.levels ||
-        source.native_layers != destination.native_layers ||
-        source.base_layer != destination.base_layer || source.has_depth != destination.has_depth ||
-        source.has_stencil != destination.has_stencil ||
+        u64(first_source_layer) + destination.native_layers > source.native_layers ||
+        u64(source.base_layer) + first_source_layer != destination.base_layer ||
+        bool(source.msaa) != bool(destination.msaa) ||
         source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         destination_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         source_desc.Width != destination_desc.Width ||
         source_desc.Height != destination_desc.Height ||
-        source_desc.DepthOrArraySize != destination_desc.DepthOrArraySize ||
+        source_desc.DepthOrArraySize != source.native_layers ||
+        destination_desc.DepthOrArraySize != destination.native_layers ||
         source_desc.MipLevels != destination_desc.MipLevels ||
         source_desc.Format != destination_desc.Format ||
         source_desc.SampleDesc.Count != destination_desc.SampleDesc.Count ||
@@ -1589,9 +3606,37 @@ void ImageCache::CopyDepthStencil(Image& source, Image& destination,
 
     Upload(source, commands);
     Upload(destination, commands);
-    Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (source.has_stencil && destination.has_stencil) {
+        BarrierDepthStencilPlanes(
+            source, commands, copy_depth ? D3D12_RESOURCE_STATE_COPY_SOURCE : source.state,
+            copy_stencil ? D3D12_RESOURCE_STATE_COPY_SOURCE : source.stencil_state);
+        BarrierDepthStencilPlanes(
+            destination, commands, copy_depth ? D3D12_RESOURCE_STATE_COPY_DEST : destination.state,
+            copy_stencil ? D3D12_RESOURCE_STATE_COPY_DEST : destination.stencil_state);
+    } else {
+        Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
 
+    // CopyTextureRegion covers entire subresources. All native destination
+    // depth layers inherit the source pattern, even if the source spans more
+    // layers. In a stencil-only copy, leave the destination depth pattern intact.
+    if (source.msaa) {
+        SetSamplePositions(commands, source.info.num_samples, source.sample_positions);
+        if (copy_depth)
+            destination.sample_positions = source.sample_positions;
+    }
+    RecordDepthStencilCopies(source, destination, commands, first_source_layer, 0,
+                             destination.native_layers, copy_depth, copy_stencil);
+    if (copy_depth)
+        destination.written = true;
+    if (copy_stencil)
+        destination.stencil_written = true;
+}
+void ImageCache::RecordDepthStencilCopies(const Image& source, const Image& destination,
+                                          ID3D12GraphicsCommandList* commands,
+                                          u32 first_source_layer, u32 first_destination_layer,
+                                          u32 layers, bool copy_depth, bool copy_stencil) {
     const auto copy_subresource = [&](u32 source_subresource, u32 destination_subresource) {
         D3D12_TEXTURE_COPY_LOCATION source_location{};
         source_location.pResource = source.Native();
@@ -1604,24 +3649,28 @@ void ImageCache::CopyDepthStencil(Image& source, Image& destination,
         // Depth/stencil and MSAA copies must cover the entire subresource.
         commands->CopyTextureRegion(&destination_location, 0, 0, 0, &source_location, nullptr);
     };
-    for (u32 layer = 0; layer < source.native_layers; ++layer) {
-        if (copy_depth) {
-            copy_subresource(DepthSubresource(0, layer, source.info.resources.levels),
-                             DepthSubresource(0, layer, destination.info.resources.levels));
-        }
-        if (copy_stencil) {
-            copy_subresource(
-                StencilSubresource(0, layer, source.info.resources.levels, source.native_layers),
-                StencilSubresource(0, layer, destination.info.resources.levels,
-                                   destination.native_layers));
+    for (u32 layer = 0; layer < layers; ++layer) {
+        const u32 src_layer = first_source_layer + layer;
+        const u32 dst_layer = first_destination_layer + layer;
+        for (u32 mip = 0; mip < source.info.resources.levels; ++mip) {
+            if (copy_depth) {
+                copy_subresource(
+                    DepthSubresource(mip, src_layer, source.info.resources.levels),
+                    DepthSubresource(mip, dst_layer, destination.info.resources.levels));
+            }
+            if (copy_stencil) {
+                copy_subresource(StencilSubresource(mip, src_layer, source.info.resources.levels,
+                                                    source.native_layers),
+                                 StencilSubresource(mip, dst_layer,
+                                                    destination.info.resources.levels,
+                                                    destination.native_layers));
+            }
         }
     }
-    if (copy_depth)
-        destination.written = true;
-    if (copy_stencil)
-        destination.stencil_written = true;
 }
 void ImageCache::RetireUploads(u64 fence) {
+    if (!pending_resolve_scratch.empty() && !fence)
+        throw std::runtime_error("D3D12 resolve scratch requires a submission fence");
     transfer_fence = fence;
     for (auto& [key, image] : images) {
         transfer_pool->Retire(std::move(image->upload), fence);
@@ -1629,6 +3678,10 @@ void ImageCache::RetireUploads(u64 fence) {
     }
     if (tilizer)
         tilizer->RetireUploads(fence);
+    for (auto& resource : pending_resolve_scratch)
+        retired_resolve_scratch.emplace_back(fence, std::move(resource));
+    pending_resolve_scratch.clear();
+    ReclaimResolveScratch();
 }
 void ImageCache::CommitDownloads() {
     const u64 fence = transfer_fence ? transfer_fence : device->LastSignaledValue();

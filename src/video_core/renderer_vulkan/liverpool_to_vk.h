@@ -79,10 +79,10 @@ inline vk::ComponentSwizzle ComponentSwizzle(AmdGpu::CompSwizzle comp_swizzle) {
 
 inline vk::ComponentMapping ComponentMapping(AmdGpu::CompMapping comp_mapping) {
     return vk::ComponentMapping{
-        .r = ComponentSwizzle(comp_mapping.r),
-        .g = ComponentSwizzle(comp_mapping.g),
-        .b = ComponentSwizzle(comp_mapping.b),
-        .a = ComponentSwizzle(comp_mapping.a),
+        ComponentSwizzle(comp_mapping.r),
+        ComponentSwizzle(comp_mapping.g),
+        ComponentSwizzle(comp_mapping.b),
+        ComponentSwizzle(comp_mapping.a),
     };
 }
 

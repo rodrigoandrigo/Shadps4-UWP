@@ -17,6 +17,7 @@ struct NativeCapabilitySnapshot {
     bool int64_shader_ops{};
     bool double_precision_float_shader_ops{};
     bool viewport_index_from_any_shader_without_gs{};
+    bool fragment_shader_barycentrics_supported{};
 };
 
 enum class NativeCapabilityFailure {

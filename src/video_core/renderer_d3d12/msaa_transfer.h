@@ -20,11 +20,14 @@ struct MsaaFormat {
     bool integer{};
 };
 MsaaFormat GetMsaaFormat(DXGI_FORMAT format, bool depth);
+bool SupportsColorMsaaTransfer(ID3D12Device* device, DXGI_FORMAT format, DXGI_FORMAT transfer,
+                               u32 samples);
+bool IsIntegerResolveFormat(DXGI_FORMAT format);
 void SetSamplePositions(ID3D12GraphicsCommandList* commands, u32 samples,
                         std::span<const D3D12_SAMPLE_POSITION> positions);
 
 class MsaaTransfer {
-public:
+  public:
     struct Resources {
         Microsoft::WRL::ComPtr<ID3D12Resource> planes;
         Microsoft::WRL::ComPtr<ID3D12Resource> stencil_planes;
@@ -39,9 +42,7 @@ public:
         return pipelines.size() * 65536 + vertex.capacity() + mask_shader.capacity();
     }
     void TrimMemory() { pipelines.clear(); }
-    const std::vector<u8>& MaskShader() const {
-        return mask_shader;
-    }
+    const std::vector<u8>& MaskShader() const { return mask_shader; }
     static void Barrier(Resources& resources, ID3D12GraphicsCommandList* commands,
                         D3D12_RESOURCE_STATES state);
     static void StencilBarrier(Resources& resources, ID3D12GraphicsCommandList* commands,
@@ -50,22 +51,44 @@ public:
                 DXGI_FORMAT format, bool depth, bool upload);
     void RecordStencil(ID3D12GraphicsCommandList* commands, ID3D12Resource* image,
                        Resources& resources, DXGI_FORMAT dsv_format, bool upload);
+    void RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands, ID3D12Resource* color,
+                                   ID3D12Resource* depth, Resources& resources,
+                                   DXGI_FORMAT color_format, bool to_depth);
     void RecordResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                        ID3D12Resource* destination, Resources& resources, ID3D12Resource* fmask,
-                       DXGI_FORMAT format, u32 width, u32 height, u32 layers);
+                       DXGI_FORMAT format, u32 width, u32 height, u32 first_source_layer,
+                       u32 layers);
+    void RecordSrgbResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
+                           ID3D12Resource* destination, Resources& resources, DXGI_FORMAT format,
+                           u32 width, u32 height, u32 first_source_layer, u32 layers);
 
-private:
+  private:
+    enum class ResolveMode : u8 {
+        None,
+        Fmask,
+        SrgbAverage,
+    };
     struct Pipeline {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> state;
     };
+    enum class DepthAlias { None, ColorToDepth, DepthToColor };
+    static constexpr u32 AllStencilBits = 8;
+    void RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
+                           ID3D12Resource* destination, Resources& resources, ID3D12Resource* fmask,
+                           DXGI_FORMAT format, u32 width, u32 height, u32 first_source_layer,
+                           u32 layers, ResolveMode mode);
     Pipeline& GetPipeline(DXGI_FORMAT format, u32 samples, bool integer, bool depth, bool upload,
-                          bool stencil, DXGI_FORMAT dsv_format, bool resolve = false);
+                          bool stencil, DXGI_FORMAT dsv_format,
+                          ResolveMode resolve = ResolveMode::None, u32 stencil_bit = AllStencilBits,
+                          DepthAlias alias = DepthAlias::None);
     std::vector<u8> Compile(std::string_view source, const wchar_t* target);
     Microsoft::WRL::ComPtr<ID3D12Device> device;
     Microsoft::WRL::ComPtr<IDxcCompiler3> compiler;
     std::vector<u8> vertex, mask_shader;
-    std::map<std::tuple<DXGI_FORMAT, u32, bool, bool, bool, bool, DXGI_FORMAT, bool>, Pipeline>
+    std::map<std::tuple<DXGI_FORMAT, u32, bool, bool, bool, bool, DXGI_FORMAT, ResolveMode, u32,
+                        DepthAlias>,
+             Pipeline>
         pipelines;
 };
 } // namespace D3D12
