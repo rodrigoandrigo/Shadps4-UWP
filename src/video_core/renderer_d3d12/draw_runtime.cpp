@@ -2776,9 +2776,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     if (capture_geometry)
         root_desc.Flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT;
-    Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
-    winrt::check_hresult(
-        D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors));
+    const auto blob = SerializeRootSignature(root_desc);
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     const auto& raster_vertex =
         !domain && raster_routing.producer ? raster_routing.producer : vertex.binary;

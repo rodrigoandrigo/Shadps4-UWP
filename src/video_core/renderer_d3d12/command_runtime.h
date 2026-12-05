@@ -182,6 +182,7 @@ class CommandRuntime {
                                bool decompress_fmask = false, bool allow_eqaa_resolve = false);
     std::shared_ptr<VideoCore::ResidentFrame> CapturePresentation(const VideoCore::ImageInfo& info);
     u64 Flush(bool synchronize_guest = true);
+    u64 SubmitPending();
     ResourceCache& Resources() { return resources; }
     bool TryCopyResidentBuffer(VAddr destination, VAddr source, u32 size);
     bool TryFillResidentBuffer(VAddr destination, u32 size, u32 value);
@@ -247,11 +248,15 @@ class CommandRuntime {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12PipelineState> state;
     };
+    Microsoft::WRL::ComPtr<ID3DBlob> SerializeRootSignature(
+        const D3D12_ROOT_SIGNATURE_DESC& description);
     Pipeline& GetPipeline(std::vector<u8> key, ID3DBlob* root,
                           const std::function<HRESULT(ID3D12RootSignature*, ID3D12PipelineState**,
                                                       D3D12_CACHED_PIPELINE_STATE)>& create);
     std::map<std::vector<u8>, Pipeline> pipelines;
     size_t pipeline_bytes{};
+    std::map<std::vector<u32>, Microsoft::WRL::ComPtr<ID3DBlob>> root_blobs;
+    size_t root_signature_bytes{};
     PersistentCache persistent_pipelines;
     struct CpuImageAccess;
     struct ImageMappingAccess;

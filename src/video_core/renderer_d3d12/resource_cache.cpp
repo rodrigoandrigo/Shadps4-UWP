@@ -1,5 +1,6 @@
 #include "core/uwp/memory_pressure.h"
 #include "video_core/renderer_d3d12/resource_cache.h"
+#include "video_core/renderer_d3d12/profile.h"
 
 #include <algorithm>
 #ifdef SHADPS4_UWP
@@ -14,6 +15,7 @@
 
 namespace D3D12 {
 namespace {
+Profile buffer_profile;
 std::vector<ResourceCache::Buffer::WriteTarget>
 UniqueRanges(std::vector<ResourceCache::Buffer::WriteTarget> ranges) {
     std::ranges::sort(ranges, [](const auto& a, const auto& b) {
@@ -762,15 +764,36 @@ ResourceCache::Buffer& ResourceCache::GetBuffer(VAddr address, u64 size, bool ph
             buffer->physical == physical && buffer->batch == batch &&
             address < buffer->address + buffer->size && buffer->address < address + size)
             throw std::runtime_error("Overlapping D3D12 buffer views require a shared allocation");
+    auto result = std::make_unique<Buffer>();
+    const u64 allocation_size = (size + 65535) & ~u64{65535};
+    if (buffers.size() >= 128 && !(size & 3) && transfer_fence <= context->CompletedValue()) {
+        auto reusable = buffers.end();
+        for (auto it = buffers.begin(); it != buffers.end(); ++it) {
+            const auto& buffer = *it->second;
+            if (buffer.batch != batch && !buffer.written &&
+                buffer.state == D3D12_RESOURCE_STATE_COMMON &&
+                ((buffer.size + 65535) & ~u64{65535}) == allocation_size &&
+                (reusable == buffers.end() || buffer.used < reusable->second->used))
+                reusable = it;
+        }
+        if (reusable != buffers.end()) {
+            result->native = std::move(reusable->second->native);
+            result->allocation_bytes = reusable->second->allocation_bytes;
+            native_bytes -= result->allocation_bytes;
+            cached_views.clear();
+            buffers.erase(reusable);
+            ++upload_statistics.reuses;
+            if (buffer_profile.enabled)
+                buffer_profile.Record("buffer_reuse", 32, 0, result->allocation_bytes);
+        }
+    }
     EnsureSpace(0, true);
     cached_views.clear();
-    auto result = std::make_unique<Buffer>();
     result->address = address;
     result->physical = physical;
     result->size = size;
     result->used = ++age;
     result->batch = batch;
-    const u64 allocation_size = (size + 3) & ~u64{3};
     D3D12_RESOURCE_DESC description{};
     description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     description.Width = allocation_size;
@@ -784,15 +807,18 @@ ResourceCache::Buffer& ResourceCache::GetBuffer(VAddr address, u64 size, bool ph
     if (!allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX)
         throw std::runtime_error("Unsupported D3D12 buffer allocation");
     EnsureSpace(allocation.SizeInBytes);
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    Microsoft::WRL::ComPtr<ID3D12Resource> native;
-    winrt::check_hresult(Core::Uwp::AllocateMemory([&] {
-        return context->Device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                                                          D3D12_RESOURCE_STATE_COMMON, nullptr,
-                                                          IID_PPV_ARGS(&native));
-    }));
-    result->native = std::move(native);
+    if (!result->native) {
+        ProfileScope allocation_timing{buffer_profile, "buffer_allocate", 32,
+                                       allocation.SizeInBytes};
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        winrt::check_hresult(Core::Uwp::AllocateMemory([&] {
+            return context->Device()->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(&result->native));
+        }));
+        ++upload_statistics.allocations;
+    }
     result->allocation_bytes =
         context->Device()->GetResourceAllocationInfo(0, 1, &description).SizeInBytes;
     auto& output = *result;

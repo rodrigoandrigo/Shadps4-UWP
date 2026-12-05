@@ -196,6 +196,7 @@ class ImageCache {
       void CommitMsaaStencilDownloads(Image& image);
       D3D12DeviceContext* device{};
       D3D12ResourceAllocator allocator;
+      std::vector<u8> upload_scratch;
       std::vector<D3D12Resource> pending_resolve_scratch;
       std::vector<std::pair<u64, D3D12Resource>> retired_resolve_scratch;
       std::shared_ptr<TransferPool> transfer_pool;

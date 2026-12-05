@@ -6,6 +6,7 @@ param(
     [string]$RuntimeDirectory = '',
     [string]$TextInputValue = '',
     [switch]$Capture,
+    [ValidateRange(1, 300)][int]$CaptureIntervalSeconds = 30,
     [switch]$NoProfile,
     [ValidateRange(1, 240)][double]$TargetFps = 60,
     [string]$UpdatePackage = ''
@@ -55,7 +56,7 @@ try {
     $env:SHADPS4_UWP_ISOLATED_INPUT = '1'
     [Environment]::SetEnvironmentVariable('SHADPS4_UWP_TEST_TEXT', $TextInputValue, 'Process')
     [Environment]::SetEnvironmentVariable('SHADPS4_UWP_CAPTURE_FRAMES', $(if ($Capture) {'1'} else {$null}), 'Process')
-    $arguments = '"{0}" "{1}" {2}' -f $Package, $UserDirectory, $DurationSeconds
+    $arguments = '"{0}" "{1}" {2} {3}' -f $Package, $UserDirectory, $DurationSeconds, $CaptureIntervalSeconds
     $process = Start-Process -FilePath $exe -ArgumentList $arguments -WorkingDirectory $run -WindowStyle Hidden `
         -RedirectStandardOutput "$run\stdout.log" -RedirectStandardError "$run\stderr.log" -PassThru
     $null = $process.Handle
@@ -81,6 +82,7 @@ try {
         RuntimeSnapshot = $RuntimeDirectory
         Schedule = $Schedule; Timeout = $timeout; ExitCode = $code
         CaptureEnabled = [bool]$Capture
+        CaptureIntervalSeconds = $CaptureIntervalSeconds
         ProfilingRequested = !$NoProfile
         ProfilingEnabled = [bool](Select-String -LiteralPath "$run\stderr.log" -SimpleMatch 'NATIVE_PROFILE' -Quiet)
         TargetFps = $TargetFps

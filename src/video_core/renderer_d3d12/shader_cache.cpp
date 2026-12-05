@@ -729,11 +729,11 @@ std::unique_ptr<TranslatedShader> ShaderCache::Translate(Shader::ShaderParams pa
     const auto guest_profile = GuestShaderProfile();
     if (!EmulatorSettings.IsInlineFetchShader()) {
         for (const auto& variant : variants) {
-            if (variant->direct_memory_access != EmulatorSettings.IsDirectMemoryAccessEnabled() ||
+            if (variant->translated.info.pgm_hash != params.hash ||
+                variant->translated.info.pgm_base != params.Base() ||
+                variant->direct_memory_access != EmulatorSettings.IsDirectMemoryAccessEnabled() ||
                 variant->guest_isa_generation != guest_profile.guest_isa_generation ||
                 !SameRuntime(variant->input_runtime, runtime) ||
-                variant->translated.info.pgm_hash != params.hash ||
-                variant->translated.info.pgm_base != params.Base() ||
                 !std::ranges::equal(variant->code, params.code))
                 continue;
             if (runtime.hw_stage == Shader::HwStage::Geometry &&

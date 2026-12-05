@@ -14,7 +14,7 @@ Profile runtime_profile;
 u64 CommandRuntime::LocalMemoryBytes() const {
     u64 bytes = resources.MemoryBytes() + inputs.MemoryBytes() + images.MemoryBytes() +
                 shaders.MemoryBytes() + gpu_commands.MemoryBytes() + pipeline_bytes +
-                pipelines.size() * 65536;
+                pipelines.size() * 65536 + root_signature_bytes;
     if (transfer_pool)
         bytes += transfer_pool->ResourceStatistics().live_bytes;
     return bytes;
@@ -33,6 +33,8 @@ void CommandRuntime::TrimLocalMemory(u64 target, bool writeback) {
     if (LocalMemoryBytes() > target) {
         pipelines.clear();
         pipeline_bytes = 0;
+        root_blobs.clear();
+        root_signature_bytes = 0;
         gpu_commands.TrimMemory();
     }
     const u64 cache_bytes = resources.MemoryBytes() + inputs.MemoryBytes() + images.MemoryBytes();
@@ -114,6 +116,8 @@ ResourceCache::UploadStatistics CommandRuntime::BufferStatistics(bool input) con
         total.cpu_bytes += next.cpu_bytes;
         total.downloads += next.downloads;
         total.download_bytes += next.download_bytes;
+        total.allocations += next.allocations;
+        total.reuses += next.reuses;
     }
     return total;
 }

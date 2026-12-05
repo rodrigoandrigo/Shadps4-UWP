@@ -89,6 +89,7 @@ class ResourceCache final : public VideoCore::GpuMemorySink {
     struct UploadStatistics {
         u64 bytes{}, full{}, partial{};
         u64 hits{}, cpu_bytes{}, downloads{}, download_bytes{};
+        u64 allocations{}, reuses{};
     };
     const UploadStatistics& GetUploadStatistics() const { return upload_statistics; }
     struct Watch {

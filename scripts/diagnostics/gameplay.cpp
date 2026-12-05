@@ -88,7 +88,10 @@ LONG CALLBACK CaptureNullGuestFault(EXCEPTION_POINTERS* exception) {
 
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 5) return 2;
+    const auto capture_interval =
+        std::chrono::seconds{argc == 5 ? std::wcstoll(argv[4], nullptr, 10) : 30};
+    if (capture_interval.count() < 1 || capture_interval.count() > 300) return 2;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         const auto profile = std::getenv("GAME_PROFILE");
@@ -145,7 +148,7 @@ int wmain(int argc, wchar_t** argv) {
         bool debugger_observed{};
         uint64_t observed_text{};
         void* fault_handler{};
-        auto last_capture = begin - std::chrono::seconds{30};
+        auto last_capture = begin - capture_interval;
         while (!done.load() && std::chrono::steady_clock::now() - begin < duration) {
             if (!debugger_observed && IsDebuggerPresent()) {
                 debugger_observed = true;
@@ -169,7 +172,7 @@ int wmain(int argc, wchar_t** argv) {
             if (now - last >= std::chrono::seconds{1}) {
                 const auto current = frames();
                 if (std::getenv("SHADPS4_UWP_CAPTURE_FRAMES") && current &&
-                    now - last_capture >= std::chrono::seconds{30}) {
+                    now - last_capture >= capture_interval) {
                     std::printf("CAPTURE_REQUEST result=%d frame=%llu\n", capture(), current);
                     last_capture = now;
                 }

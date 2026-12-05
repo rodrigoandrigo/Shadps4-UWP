@@ -1810,7 +1810,8 @@ bool ImageCache::InvalidateCpu(std::span<const ResourceCache::Range> ranges, boo
     return changed;
 }
 u64 ImageCache::MemoryBytes() const {
-    u64 bytes = native_bytes + allocator.Stats().live_bytes + transfers.MemoryBytes();
+    u64 bytes = native_bytes + allocator.Stats().live_bytes + transfers.MemoryBytes() +
+                upload_scratch.capacity();
     if (tilizer)
         bytes += tilizer->MemoryBytes();
     for (const auto& [key, image] : images)
@@ -1825,6 +1826,8 @@ void ImageCache::ReclaimResolveScratch() {
 }
 void ImageCache::TrimMemory(u64 target, bool writeback) {
     ReclaimResolveScratch();
+    if (MemoryBytes() > target)
+        std::vector<u8>{}.swap(upload_scratch);
     while (MemoryBytes() > target && !images.empty()) {
         auto oldest = images.end();
         for (auto it = images.begin(); it != images.end(); ++it)
@@ -2485,13 +2488,22 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
                    : image.resident && !image.cpu_dirty     ? 1
                                                             : 0;
         };
-        auto compatible = key;
-        compatible[7] = compatible[8] = 0;
-        compatible[view_format_key] = 0;
-        for (auto candidate = images.begin(); candidate != images.end(); ++candidate) {
-            auto other = candidate->first;
-            other[7] = other[8] = 0;
-            other[view_format_key] = 0;
+        for (auto candidate = images.begin();
+             candidate != images.end() && (found == images.end() || priority(*found->second) < 2);
+             ++candidate) {
+            const auto& other = candidate->first;
+            if (candidate == found || other.size() != key.size())
+                continue;
+            bool compatible = true;
+            for (size_t index = 0; index < key.size(); ++index) {
+                if (index != 7 && index != 8 && index != view_format_key &&
+                    other[index] != key[index]) {
+                    compatible = false;
+                    break;
+                }
+            }
+            if (!compatible)
+                continue;
             const auto description = candidate->second->Native()->GetDesc();
             const DXGI_FORMAT candidate_view_format =
                 candidate->second->logic_op || candidate->second->packed_a2_snorm_output
@@ -2499,8 +2511,7 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
                     : ConvertImageFormat(candidate->second->info.pixel_format);
             const bool format_compatible =
                 CompatibleImageViews(description.Format, candidate_view_format, view_format);
-            if (other == compatible &&
-                candidate->second->info.props.is_depth == info.props.is_depth &&
+            if (candidate->second->info.props.is_depth == info.props.is_depth &&
                 (info.props.is_depth || MatchesColorEncoding(candidate->second->info, info)) &&
                 (description.Flags & flags) == flags && format_compatible &&
                 (found == images.end() ||
@@ -2583,7 +2594,7 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     }
     if (persistent) {
         for (auto& [other_key, other] : images)
-            if (other.get() != migration_source &&
+            if ((other->written || other->stencil_written) && other.get() != migration_source &&
                 (found == images.end() || other.get() != found->second.get()) &&
                 (Overlaps(*other, info.guest_address, info.guest_size) ||
                  Overlaps(*other, info.stencil_addr, info.stencil_size)))
@@ -3181,12 +3192,13 @@ void ImageCache::Upload(Image& image, ID3D12GraphicsCommandList* commands, VAddr
             std::vector<u8>{}.swap(image.guest);
             return;
         }
-        std::vector<u8> guest(image.info.guest_size);
+        auto& guest = upload_scratch;
+        guest.resize(image.info.guest_size);
         read(read_address ? read_address : image.info.guest_address, guest);
         changed = image.msaa || guest != image.guest;
         if (!changed)
             return;
-        image.guest = std::move(guest);
+        image.guest.swap(guest);
         if (gpu_supported) {
             gpu_detile = true;
             return;
@@ -3270,21 +3282,23 @@ void ImageCache::UploadStencil(Image& image, ID3D12GraphicsCommandList* commands
     bool depth_changed = false;
     bool stencil_changed = false;
     if (image.has_depth) {
-        std::vector<u8> guest(image.info.guest_size);
+        auto& guest = upload_scratch;
+        guest.resize(image.info.guest_size);
         read(depth_source, guest);
         depth_changed = guest != image.guest;
         if (depth_changed) {
-            image.guest = std::move(guest);
+            image.guest.swap(guest);
             image.linear.resize(image.guest.size());
             VideoCore::ConvertTiling(image.guest, image.linear, image.info, false);
         }
     }
     if (image.has_stencil) {
-        std::vector<u8> guest(image.info.stencil_size);
+        auto& guest = upload_scratch;
+        guest.resize(image.info.stencil_size);
         read(stencil_source, guest);
         stencil_changed = guest != image.stencil_guest;
         if (stencil_changed) {
-            image.stencil_guest = std::move(guest);
+            image.stencil_guest.swap(guest);
             image.stencil_linear.resize(image.stencil_guest.size());
             const VideoCore::ImageInfo stencil_info = StencilImageInfo(image.info);
             VideoCore::ConvertTiling(image.stencil_guest, image.stencil_linear, stencil_info,
@@ -3344,21 +3358,23 @@ void ImageCache::UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* comm
     bool depth_changed = false;
     bool stencil_changed = false;
     if (image.has_depth) {
-        std::vector<u8> guest(image.info.guest_size);
+        auto& guest = upload_scratch;
+        guest.resize(image.info.guest_size);
         read(depth_source, guest);
         depth_changed = guest != image.guest;
         if (depth_changed) {
-            image.guest = std::move(guest);
+            image.guest.swap(guest);
             image.linear.resize(image.guest.size());
             VideoCore::ConvertTiling(image.guest, image.linear, image.info, false);
         }
     }
     if (image.has_stencil) {
-        std::vector<u8> guest(image.info.stencil_size);
+        auto& guest = upload_scratch;
+        guest.resize(image.info.stencil_size);
         read(stencil_source, guest);
         stencil_changed = guest != image.stencil_guest;
         if (stencil_changed) {
-            image.stencil_guest = std::move(guest);
+            image.stencil_guest.swap(guest);
             image.stencil_linear.resize(image.stencil_guest.size());
             const VideoCore::ImageInfo stencil_info = StencilImageInfo(image.info);
             VideoCore::ConvertTiling(image.stencil_guest, image.stencil_linear, stencil_info,

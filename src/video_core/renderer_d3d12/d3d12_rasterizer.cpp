@@ -2916,7 +2916,7 @@ u64 Rasterizer::Flush() {
     u64 ticket{};
     Execute([&] {
         Core::MemoryManager::GuestCopyScope scope{&memory};
-        ProfileSample(profile, "flush", 64, [&] { ticket = runtime->Flush(false); });
+        ProfileSample(profile, "flush", 64, [&] { ticket = runtime->SubmitPending(); });
     });
     return ticket;
 }

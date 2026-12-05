@@ -436,6 +436,16 @@ u32 CommandRuntime::StrmoutFilledSize() {
     }
     return strmout_filled;
 }
+u64 CommandRuntime::SubmitPending() {
+    auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
+                              [&] { return std::unique_lock{mutex}; });
+    if (failed)
+        throw std::runtime_error("D3D12 cannot submit commands after failure");
+    if (!image_watches || contexts.empty() || image_mapping_count.load())
+        return Flush(false);
+    SubmitReady();
+    return device.LastSignaledValue();
+}
 u64 CommandRuntime::Flush(bool synchronize_guest) {
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
                               [&] { return std::unique_lock{mutex}; });
@@ -444,7 +454,7 @@ u64 CommandRuntime::Flush(bool synchronize_guest) {
             "D3D12 command runtime requires recreation after recording failure");
     DrainContexts();
     for (auto& context : contexts)
-        if (!context->failed)
+        if (!context->failed && (synchronize_guest || !context->image_watches))
             context->Flush(synchronize_guest);
     if (synchronize_guest || !image_watches) {
         SynchronizeBuffers({}, false, true);
@@ -1628,9 +1638,7 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
     D3D12_ROOT_SIGNATURE_DESC root_description{};
     root_description.NumParameters = parameters.size();
     root_description.pParameters = parameters.data();
-    Microsoft::WRL::ComPtr<ID3DBlob> root_blob, errors;
-    winrt::check_hresult(D3D12SerializeRootSignature(
-        &root_description, D3D_ROOT_SIGNATURE_VERSION_1, &root_blob, &errors));
+    const auto root_blob = SerializeRootSignature(root_description);
     std::vector<u8> pipeline_key{0};
     pipeline_key.insert(pipeline_key.end(), shader.binary->dxil.begin(), shader.binary->dxil.end());
     const auto* root_bytes = static_cast<const u8*>(root_blob->GetBufferPointer());
