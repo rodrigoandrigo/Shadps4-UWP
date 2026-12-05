@@ -1,11 +1,17 @@
 #include "video_core/renderer_d3d12/image_buffer_alias.h"
 
+#include <algorithm>
+#include <bit>
+#include <iterator>
+#include <optional>
+#include <stdexcept>
 #include "shader_recompiler/ir/passes/buffer_format.h"
 #include "shader_recompiler/ir/passes/resource_pass.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reinterpret.h"
 #include "video_core/renderer_d3d12/bptc.h"
 #include "video_core/renderer_d3d12/image_cache.h"
+#include "video_core/renderer_d3d12/linear_bc_layout.h"
 #include "video_core/renderer_d3d12/msaa_transfer.h"
 #include "video_core/renderer_d3d12/packed_image_capabilities.h"
 #include "video_core/renderer_d3d12/resource_cache.h"
@@ -14,11 +20,6 @@
 #include "video_core/renderer_d3d12/storage_image_msaa_policy.h"
 #include "video_core/renderer_d3d12/storage_image_policy.h"
 #include "video_core/texture_cache/cpu_tiling.h"
-#include <algorithm>
-#include <bit>
-#include <iterator>
-#include <optional>
-#include <stdexcept>
 
 namespace D3D12 {
 namespace {
@@ -27,15 +28,32 @@ namespace Optimization = Shader::Optimization;
 
 constexpr bool IsWriteOnlyTypedStoreFormat(AmdGpu::DataFormat format,
                                            AmdGpu::NumberFormat number_format) noexcept {
-    if (format == AmdGpu::DataFormat::Format10_11_11 || format == AmdGpu::DataFormat::Format5_9_9_9)
-        return number_format == AmdGpu::NumberFormat::Float;
-    const bool r32_format = format == AmdGpu::DataFormat::Format32 ||
-                            format == AmdGpu::DataFormat::Format32_32 ||
-                            format == AmdGpu::DataFormat::Format32_32_32 ||
-                            format == AmdGpu::DataFormat::Format32_32_32_32;
-    return r32_format && (number_format == AmdGpu::NumberFormat::Uint ||
-                          number_format == AmdGpu::NumberFormat::Sint ||
-                          number_format == AmdGpu::NumberFormat::Float);
+    using D = AmdGpu::DataFormat;
+    using N = AmdGpu::NumberFormat;
+    const bool integer = number_format == N::Uint || number_format == N::Sint;
+    const bool normalized = number_format == N::Unorm || number_format == N::Snorm;
+    switch (format) {
+    case D::Format8:
+    case D::Format8_8:
+    case D::Format8_8_8_8:
+        return integer || normalized;
+    case D::Format16:
+    case D::Format16_16:
+    case D::Format16_16_16_16:
+        return integer || normalized || number_format == N::Float;
+    case D::Format2_10_10_10:
+        return number_format == N::Unorm || number_format == N::Uint;
+    case D::Format10_11_11:
+    case D::Format5_9_9_9:
+        return number_format == N::Float;
+    case D::Format32:
+    case D::Format32_32:
+    case D::Format32_32_32:
+    case D::Format32_32_32_32:
+        return integer || number_format == N::Float;
+    default:
+        return false;
+    }
 }
 constexpr bool IsPackedRgb16Format(AmdGpu::DataFormat format,
                                    AmdGpu::NumberFormat number_format) noexcept {
@@ -181,14 +199,19 @@ IR::U32 Address(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& coo
     const bool block_image = image.info.props.is_block;
     for (u32 level = 0; level < image.info.resources.levels; ++level) {
         const auto& layout = image.info.mips_layout[level];
-        const u32 pitch_blocks = block_image ? (u32(layout.pitch) + 3) / 4 : layout.pitch;
-        const u32 height_blocks = block_image ? (u32(layout.height) + 3) / 4 : layout.height;
+        const auto stored_bc =
+            image.linear_bc ? DescribeLinearBcMip(image.info, level) : std::nullopt;
+        if (image.linear_bc && !stored_bc)
+            throw std::runtime_error("Invalid shared linear BC mip range");
+        const u32 pitch_blocks = stored_bc     ? stored_bc->pitch_blocks
+                                 : block_image ? (u32(layout.pitch) + 3) / 4
+                                               : layout.pitch;
+        const u32 height_blocks = stored_bc     ? stored_bc->rows
+                                  : block_image ? (u32(layout.height) + 3) / 4
+                                                : layout.height;
         if (!pitch_blocks || !height_blocks)
             throw std::runtime_error("Invalid shared image block pitch or height");
         const u32 element_bytes = image.info.num_bits / 8;
-        if (image.linear_bc && (layout.offset % element_bytes || layout.size % element_bytes ||
-                                u64(layout.offset) + layout.size > image.info.guest_size))
-            throw std::runtime_error("Invalid shared linear BC mip range");
         const auto selected = ir.IEqual(mip, ir.Imm32(level));
         auto inside = ir.LogicalAnd(
             ir.ILessThan(x, ir.Imm32(std::max(1u, image.info.size.width >> level)), false),
@@ -212,7 +235,9 @@ IR::U32 Address(IR::IREmitter& ir, const ImageAlias& image, const IR::Value& coo
                       ir.Imm32(StorageImageMsaaPolicy::SampleMask(image.info.num_samples)))};
         const IR::U32 plane{
             ir.IAdd(ir.IMul(absolute_slice, ir.Imm32(image.info.num_samples)), sample_index)};
-        const u32 planes = layout.size / (u64(pitch_blocks) * height_blocks * element_bytes);
+        const u32 planes = stored_bc
+                               ? stored_bc->depth_slices * image.info.resources.layers
+                               : layout.size / (u64(pitch_blocks) * height_blocks * element_bytes);
         valid = ir.LogicalAnd(valid, ir.LogicalOr(ir.LogicalNot(selected),
                                                   ir.ILessThan(plane, ir.Imm32(planes), false)));
         const auto bx = block_image ? IR::U32{ir.ShiftRightLogical(x, ir.Imm32(2u))} : x;
@@ -1541,16 +1566,18 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
                 image_operations[inst.Arg(0).U32()].store = true;
             } else if (Optimization::IsImageAtomicInstruction(inst)) {
                 image_operations[inst.Arg(0).U32()].atomic = true;
-            } else if (IsSampledInstruction(opcode)) {
+            } else if (ImageInstruction(opcode) && opcode != IR::Opcode::ImageQueryDimensions) {
+                // Treat unclassified texel accesses conservatively, even if a later
+                // pass normally rewrites them. A dimension query reads no texel.
                 image_operations[inst.Arg(0).U32() & 0xffff].load = true;
             }
         }
     }
     std::optional<bool> unaligned_bc_supported;
     const auto supports_view = [&](u32 index, D3D12_FORMAT_SUPPORT1 usage,
-                                   bool allow_write_only_typed_store = false) {
+                                   bool write_only_typed_store = false) {
         if (!device)
-            return !allow_write_only_typed_store;
+            return !write_only_typed_store;
         const auto& resource = info.images[index];
         const auto sharp = resource.GetSharp(info);
         const auto& layout = layouts[index];
@@ -1662,25 +1689,19 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             const bool typed_load = (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0;
             const bool typed_store =
                 (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0;
-            const bool format_supported =
-                IsWriteOnlyTypedStoreFormat(sharp.GetDataFmt(), sharp.GetNumberFmt());
-            const bool store_only =
-                allow_write_only_typed_store && resource.is_written &&
-                StorageImagePolicy::IsWriteOnlyTypedStoreCandidate(
-                    format_supported, resource.is_depth,
-                    {.load = image_operations[index].load,
-                     .store = image_operations[index].store,
-                     .feedback = resource.is_feedback,
-                     .atomic = resource.is_atomic || image_operations[index].atomic});
             const StorageImagePolicy::TypedUavSupport typed_support{typed_view, typed_load,
                                                                     typed_store};
-            return store_only ? StorageImagePolicy::SupportsWriteOnlyTypedUav(device != nullptr,
-                                                                              typed_support)
-                              : StorageImagePolicy::SupportsTypedUav(typed_support, true, true);
+            // The caller has already combined the actual image instructions,
+            // feedback flags, and the format whitelist for a write-only view.
+            return write_only_typed_store
+                       ? StorageImagePolicy::SupportsWriteOnlyTypedUav(device != nullptr,
+                                                                       typed_support)
+                       : StorageImagePolicy::SupportsTypedUav(typed_support, true, true);
         }
         return true;
     };
     const u32 original_buffers = info.buffers.size();
+    shader.write_only_typed_images.assign(info.images.size(), 0);
     for (u32 i = 0; i < info.images.size(); ++i) {
         const auto sharp = info.images[i].GetSharp(info);
         const auto format = ShaderDataFormat(sharp);
@@ -1702,15 +1723,23 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
         if (rgb96 && (operations.store || operations.atomic))
             throw std::runtime_error(
                 "Vulkan RGB96 format capabilities do not advertise image stores or atomics");
+        // Only relax the typed-load requirement for the direct 10:10:10:2
+        // encoding, not its alternate channel order or converted number types.
+        const bool exact_1010102 = format != AmdGpu::DataFormat::Format2_10_10_10 ||
+                                   (AmdGpu::DataFormat(sharp.data_format) == format &&
+                                    sharp.GetNumberConversion() == AmdGpu::NumberConversion::None);
         const bool typed_store_format_supported =
-            IsWriteOnlyTypedStoreFormat(format, number_format);
+            exact_1010102 && IsWriteOnlyTypedStoreFormat(format, number_format) &&
+            IsWriteOnlyTypedStoreFormat(sharp.GetDataFmt(), number_format);
         const bool write_only_typed_store =
             info.images[i].is_written && layouts[i].num_samples == 1 &&
+            !layouts[i].props.is_depth &&
             StorageImagePolicy::IsWriteOnlyTypedStoreCandidate(typed_store_format_supported,
                                                                info.images[i].is_depth, operations);
+        shader.write_only_typed_images[i] = write_only_typed_store;
         const bool force_shared_r16_store_fallback =
             StorageImagePolicy::RequiresSharedR16StoreFallback(
-                format == AmdGpu::DataFormat::Format16, typed_store_format_supported,
+                format == AmdGpu::DataFormat::Format16, write_only_typed_store,
                 info.images[i].is_depth, layouts[i].num_samples == 1, operations);
         const bool portable_rgb9e5 =
             storage && format == AmdGpu::DataFormat::Format5_9_9_9 &&
@@ -2096,9 +2125,12 @@ bool LowerImageBufferAliases(CompiledShader& shader, IR::Program& program,
             }
         }
     }
-    for (u32 i = info.images.size(); i > 0; --i)
-        if (selected[i - 1])
+    for (u32 i = info.images.size(); i > 0; --i) {
+        if (selected[i - 1]) {
             info.images.erase(info.images.begin() + i - 1);
+            shader.write_only_typed_images.erase(shader.write_only_typed_images.begin() + i - 1);
+        }
+    }
     return true;
 }
 bool LowerBufferAliases(CompiledShader& shader, IR::Program& program,

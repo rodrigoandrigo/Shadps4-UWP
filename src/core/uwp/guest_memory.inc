@@ -544,6 +544,10 @@ static int host_protect(uintptr_t address, uint64_t size, int prot) {
                 uwp_promote(physical, page->physical))
                 uwp_fail("executable protection promotion", page->address);
         }
+        if (page->protection[(at - page->address) / 4096] == prot) {
+            at += 4096;
+            continue;
+        }
         if (page->kind == 3 || page->kind == 4) {
             if (!uwp_swap_protect(page, (unsigned)((at - page->address) / 4096), prot)) {
                 result = -1;
@@ -675,7 +679,13 @@ static int uwp_backing_read(uintptr_t address, void* dest, uint64_t size) {
         if (n > size)
             n = size;
         UwpPhysical* physical = &uwp_physical[page->physical / PAGE];
-        if (physical->disk && !physical->section) {
+        int readable = page->kind == 2;
+        for (uint64_t subpage = offset / 4096;
+             readable && subpage < (offset + n + 4095) / 4096; ++subpage)
+            readable = win_prot(page->protection[subpage]) != PAGE_NOACCESS;
+        if (readable) {
+            memcpy(dest, (const void*)address, (size_t)n);
+        } else if (physical->disk && !physical->section) {
             if (!uwp_swap_read_backing(page->physical, offset, dest, n)) {
                 result = 0;
                 break;

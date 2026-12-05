@@ -21,7 +21,10 @@ class ResourceBindings {
                 std::span<const float, 24> clip_planes, VAddr border_colors,
                 const ResourceCache::Read& read, std::span<const u8, 65536> gds,
                 std::span<const u8> shared_memory = {});
-    void PrepareImages(const ImageCache::ImageMigration& migrate = {});
+    void PrepareImages(const ImageCache::ImageMigration& migrate = {},
+                       const std::function<bool(const ImageCache::Image&)>& can_bind_mip = {});
+    bool HasResidentColorMips() const;
+    void AppendResidentMipRanges(std::vector<ResourceCache::Range>& ranges) const;
     // Returns true if an SRV was bound directly to the read-only depth attachment.
     bool PrepareAttachmentFeedback(std::span<ImageCache::Image*> attachments,
                                    std::span<const bool> attachment_writes,
@@ -33,6 +36,8 @@ class ResourceBindings {
     }
     u64 FeedbackSnapshotBytes() const { return feedback_snapshot_bytes; }
     std::span<const ResourceCache::Range> GuestRanges() const { return guest_ranges; }
+    void PrepareBuffers();
+    std::span<const ResourceCache::Range> BufferRanges() const { return buffer_ranges; }
     std::vector<ResourceCache::Range> ImageRanges() const;
     std::vector<ResourceCache::Range> CpuRanges(VAddr border_colors,
                                                 bool written_only = false) const;
@@ -60,6 +65,8 @@ class ResourceBindings {
     ImageCache& images;
     std::vector<Entry> entries;
     std::vector<ResourceCache::Range> guest_ranges;
+    std::vector<ResourceCache::Range> buffer_ranges;
+    std::vector<bool> snapshot_buffers;
     std::vector<D3D12_DESCRIPTOR_RANGE> resource_ranges, sampler_ranges;
     struct FeedbackView {
         ID3D12Resource* resource{};
@@ -67,6 +74,7 @@ class ResourceBindings {
         DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
     };
     std::vector<FeedbackView> feedback_resource_views;
+    std::vector<ImageCache::ResidentColorMip> resident_color_mips;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> feedback_snapshots;
     u64 feedback_snapshot_bytes{};
     D3D12DescriptorArena owned_resources, owned_samplers;

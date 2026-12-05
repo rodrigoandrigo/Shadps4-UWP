@@ -177,6 +177,68 @@ bool RunCommandDependencies(uint8_t *bytes, uint8_t *alias_bytes) {
   pass &= neighbor == 0xaabbccdd && original == 0x11223344;
   std::printf("PERSISTENT_BUFFER_CPU_ALIAS neighbor=%08x original=%08x %s\n",
       neighbor, original, pass ? "PASS" : "FAIL");
+  auto *alias_shader = reinterpret_cast<uint32_t *>(bytes + 0x18200);
+  const uint32_t alias_code[]{0x7e0002ff, 0x6f654321, 0x7e020280,
+      0xe0701000, 0x80010001, 0xbf8c0f70, 0xe0301000, 0x80000201,
+      0xbf8c0f70, 0xe0701000, 0x80020201, 0xbf8c0f70, 0xbf810000};
+  std::memcpy(alias_shader, alias_code, sizeof(alias_code));
+  const ShaderBinaryInfo alias_info{{'O', 'r', 'b', 'S', 'h', 'd', 'r'}, 1,
+      uint32_t(sizeof(alias_code)) << 8, 0, 0x703031726f616c69, 0};
+  std::memcpy(bytes + 0x18240, &alias_info, sizeof(alias_info));
+  commands.current = words + initialized;
+  commands.Packet(0x58, {(1u << 18) | (1u << 22) | (1u << 23),
+      0xffffffff, 0xff, 0, 0, 10}, true);
+  commands.Register(0x2e12, 1u << 6);
+  commands.Register(0x2e13, 12 << 1);
+  program(alias_shader);
+  buffer(0, uintptr_t(alias_bytes + 0x1c0000));
+  buffer(4, uintptr_t(bytes + 0x1c0000));
+  buffer(8, uintptr_t(bytes + 0x24000c));
+  commands.Packet(0x15, {1, 1, 1, 0x21}, true);
+  *fence = 0;
+  commands.Packet(0x48, {47u | (6u << 8), uint32_t(completion),
+      uint32_t(completion >> 32) | (2u << 29), 1}, true);
+  commands.Packet(0x47, {20u | (5u << 8), uint32_t(completion),
+      uint32_t(completion >> 32) | (1u << 29), 2, 0});
+  sizes[0] = uint32_t((commands.current - commands.begin) * 4);
+  if (sceGnmSubmitCommandBuffers(1, addresses, sizes, nullptr, nullptr) < 0)
+    return false;
+  while (*fence != 2)
+    sceKernelUsleep(1000);
+  const bool writable_alias =
+      *reinterpret_cast<volatile uint32_t *>(bytes + 0x24000c) == 0x6f654321 &&
+      *reinterpret_cast<volatile uint32_t *>(alias_bytes + 0x1c0000) == 0x6f654321;
+  std::printf("READONLY_BUFFER_WRITABLE_ALIAS %s\n", writable_alias ? "PASS" : "FAIL");
+  pass &= writable_alias;
+  bool mutations = true;
+  for (uint32_t iteration = 0; iteration < 4; ++iteration) {
+    const auto source = uintptr_t(alias_bytes + 0x1c0000 + (iteration & 1) * 4);
+    const uint32_t expected = 0x12345678u + iteration * 0x11111111u;
+    *reinterpret_cast<volatile uint32_t *>(source) = expected;
+    commands.current = words + initialized;
+    commands.Packet(0x58, {(1u << 18) | (1u << 22) | (1u << 23),
+        0xffffffff, 0xff, 0, 0, 10}, true);
+    commands.Register(0x2e12, 0);
+    commands.Register(0x2e13, 8 << 1);
+    program(copy);
+    buffer(0, source);
+    buffer(4, uintptr_t(bytes + 0x240008));
+    commands.Packet(0x15, {1, 1, 1, 0x21}, true);
+    *fence = 0;
+    commands.Packet(0x48, {47u | (6u << 8), uint32_t(completion),
+        uint32_t(completion >> 32) | (2u << 29), 1}, true);
+    commands.Packet(0x47, {20u | (5u << 8), uint32_t(completion),
+        uint32_t(completion >> 32) | (1u << 29), 2, 0});
+    sizes[0] = uint32_t((commands.current - commands.begin) * 4);
+    if (sceGnmSubmitCommandBuffers(1, addresses, sizes, nullptr, nullptr) < 0)
+      return false;
+    while (*fence != 2)
+      sceKernelUsleep(1000);
+    mutations &= *reinterpret_cast<volatile uint32_t *>(bytes + 0x240008) == expected;
+  }
+  std::printf("READONLY_BUFFER_MUTATIONS iterations=4 alias=cpu-rewrite %s\n",
+      mutations ? "PASS" : "FAIL");
+  pass &= mutations;
   return pass;
 }
 
@@ -841,7 +903,8 @@ bool RunStageSharing(uint8_t *bytes, uint8_t *read_alias, uint32_t blend_case = 
                      bool readonly_feedback = false, bool coherent_fetch = false,
                      bool coherent_indices = false, uint32_t index_capacity = 3,
                      bool index_fan = false, uint32_t index_swap = 0,
-                     bool index_restart = false, bool update_fetch_descriptor = false) {
+                     bool index_restart = false, bool update_fetch_descriptor = false,
+                     uint32_t fetch_padding = 0) {
   constexpr uint32_t RestartIndex = 0x11223344;
   constexpr uint32_t RestartStream[]{RestartIndex, 0, 1, 2, RestartIndex};
   auto *source = reinterpret_cast<volatile uint32_t *>(bytes + 0x40000);
@@ -973,10 +1036,13 @@ bool RunStageSharing(uint8_t *bytes, uint8_t *read_alias, uint32_t blend_case = 
   std::memcpy(ps_user, image, sizeof(image));
   uint32_t descriptor_word{};
   if (coherent_fetch || coherent_indices) {
-    auto *fetch = reinterpret_cast<uint32_t *>(bytes + 0x72000);
+    auto *fetch = reinterpret_cast<uint32_t *>(bytes + 0x76000);
     const uint32_t instructions[]{0xc0860304, 0xe00c2000, 0x80030800,
                                   0xbf8c0f70, 0xbe802000};
     std::memcpy(fetch, instructions, sizeof(instructions));
+    for (uint32_t i = 0; i < fetch_padding; ++i)
+      fetch[4 + i] = 0xbf8c0f70;
+    fetch[4 + fetch_padding] = instructions[4];
     auto *table = reinterpret_cast<uint32_t *>(bytes + 0x72100);
     const uint32_t descriptor[]{uint32_t(uintptr_t(source)),
         uint32_t(uintptr_t(source) >> 32) | (16u << 16), 3,
@@ -1643,6 +1709,12 @@ int main() {
   const bool fetch_descriptor =
       RunStageSharing(bytes, alias_bytes, 0, false, true, false, 3, false, 0, false, true);
   std::printf("COHERENT_FETCH_DESCRIPTOR %s\n", fetch_descriptor ? "PASS" : "FAIL");
+  bool long_fetch = true;
+  for (const uint32_t padding : {64u, 128u}) {
+    const bool result = RunStageSharing(bytes, alias_bytes, 0, false, true, false, 3, false, 0, false, true, padding);
+    std::printf("COHERENT_LONG_FETCH padding=%u %s\n", padding, result ? "PASS" : "FAIL");
+    long_fetch &= result;
+  }
   const bool coherent_indices = RunStageSharing(bytes, bytes, 0, false, false, true);
   const bool coherent_indices_alias = RunStageSharing(bytes, alias_bytes, 0, false, false, true);
   std::printf("COHERENT_INDEX_FETCH direct=%s alias=%s\n",
@@ -1721,7 +1793,7 @@ int main() {
                  image_buffer_alt && image_buffer_alt_bank && image_residency &&
                  image_residency_alias && cmask_mixed && typed_clears &&
                  stage_sharing && stage_sharing_alias && coherent_fetch && coherent_fetch_alias &&
-                 fetch_descriptor &&
+                 fetch_descriptor && long_fetch &&
                  coherent_indices && coherent_indices_alias && bounded_indices &&
                  readonly_attachment &&
                  readonly_attachment_alias && command_dependencies && minmax_blend && !timed_out && rc >= 0

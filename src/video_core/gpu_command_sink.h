@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <fmt/format.h>
@@ -41,6 +42,10 @@ public:
     virtual void Finish() = 0;
     virtual void PreparePredicateRead(VAddr, u64) {
         Finish();
+    }
+    virtual std::shared_ptr<void> AcquireCpuAccess(VAddr address, u64 size, bool) {
+        PreparePredicateRead(address, size);
+        return {};
     }
     virtual void RequestFlush(u64) {
         Flush();

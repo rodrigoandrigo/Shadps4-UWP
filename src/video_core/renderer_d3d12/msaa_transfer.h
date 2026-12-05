@@ -23,6 +23,8 @@ MsaaFormat GetMsaaFormat(DXGI_FORMAT format, bool depth);
 bool SupportsColorMsaaTransfer(ID3D12Device* device, DXGI_FORMAT format, DXGI_FORMAT transfer,
                                u32 samples);
 bool IsIntegerResolveFormat(DXGI_FORMAT format);
+enum class D16AliasEncoding { Unsupported, Unorm16, Uint16, PackedUint32 };
+D16AliasEncoding GetD16AliasEncoding(DXGI_FORMAT color_format, u32 samples);
 void SetSamplePositions(ID3D12GraphicsCommandList* commands, u32 samples,
                         std::span<const D3D12_SAMPLE_POSITION> positions);
 
@@ -36,6 +38,7 @@ class MsaaTransfer {
         D3D12DescriptorArena descriptors, targets, depth_targets;
         D3D12DescriptorArena stencil_descriptors;
         D3D12DescriptorArena resolve_descriptors, resolve_targets;
+        D3D12DescriptorArena depth_alias_descriptors;
     };
     void Initialize(ID3D12Device* device);
     u64 MemoryBytes() const {
@@ -53,11 +56,12 @@ class MsaaTransfer {
                        Resources& resources, DXGI_FORMAT dsv_format, bool upload);
     void RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands, ID3D12Resource* color,
                                    ID3D12Resource* depth, Resources& resources,
-                                   DXGI_FORMAT color_format, bool to_depth);
+                                   DXGI_FORMAT color_format, bool to_depth,
+                                   u32 first_destination_layer, u32 layers);
     void RecordResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                        ID3D12Resource* destination, Resources& resources, ID3D12Resource* fmask,
                        DXGI_FORMAT format, u32 width, u32 height, u32 first_source_layer,
-                       u32 layers);
+                       u32 layers, u32 coverage_samples);
     void RecordSrgbResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                            ID3D12Resource* destination, Resources& resources, DXGI_FORMAT format,
                            u32 width, u32 height, u32 first_source_layer, u32 layers);
@@ -77,7 +81,7 @@ class MsaaTransfer {
     void RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                            ID3D12Resource* destination, Resources& resources, ID3D12Resource* fmask,
                            DXGI_FORMAT format, u32 width, u32 height, u32 first_source_layer,
-                           u32 layers, ResolveMode mode);
+                           u32 layers, ResolveMode mode, u32 coverage_samples);
     Pipeline& GetPipeline(DXGI_FORMAT format, u32 samples, bool integer, bool depth, bool upload,
                           bool stencil, DXGI_FORMAT dsv_format,
                           ResolveMode resolve = ResolveMode::None, u32 stencil_bit = AllStencilBits,

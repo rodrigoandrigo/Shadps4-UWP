@@ -137,6 +137,74 @@ static void FenceDrainAndDownload(VideoCore::GpuCommandSink* rasterizer) {
     }
 }
 
+// Command-stream consumers run on the CPU even when the last writer was on the
+// GPU. Synchronize the watched bytes rather than flushing every render resource.
+static bool WaitRegMemReady(VideoCore::GpuCommandSink* rasterizer, const PM4CmdWaitRegMem& packet,
+                            std::span<const u32> regs) {
+    if (packet.function.Value() == PM4CmdWaitRegMem::Function::Always)
+        return true;
+    if (!rasterizer || packet.mem_space.Value() != PM4CmdWaitRegMem::MemSpace::Memory)
+        return packet.Test(regs);
+    const auto address = packet.Address<VAddr>();
+    if (!address || address > UINT64_MAX - sizeof(u32))
+        throw std::runtime_error("Invalid WAIT_REG_MEM address");
+    VideoCore::StreamCopyLane::Instance().DrainProducer();
+    const auto access = rasterizer->AcquireCpuAccess(address, sizeof(u32), false);
+    return packet.Test(regs);
+}
+
+// Poll with read access; obtain write access only to increment, signal or
+// consume the semaphore. No guard survives a command-queue yield.
+static bool ProcessMemorySemaphore(VideoCore::GpuCommandSink* rasterizer,
+                                   const PM4CmdMemSemaphore& packet) {
+    const auto address = packet.Address<VAddr>();
+    if (!address || address > UINT64_MAX - sizeof(u64))
+        throw std::runtime_error("Invalid MEM_SEMAPHORE address");
+    if (!rasterizer) {
+        if (packet.IsSignaling())
+            packet.Signal();
+        else if (packet.Signaled())
+            packet.Decrement();
+        else
+            return false;
+        return true;
+    }
+    VideoCore::StreamCopyLane::Instance().DrainProducer();
+    if (packet.IsSignaling()) {
+        const auto access = rasterizer->AcquireCpuAccess(address, sizeof(u64), true);
+        packet.Signal();
+        return true;
+    }
+    {
+        const auto access = rasterizer->AcquireCpuAccess(address, sizeof(u64), false);
+        if (!packet.Signaled())
+            return false;
+    }
+    const auto access = rasterizer->AcquireCpuAccess(address, sizeof(u64), true);
+    // A producer may change the value while the read guard is released.
+    if (!packet.Signaled())
+        return false;
+    packet.Decrement();
+    return true;
+}
+
+static std::span<const u32> PrepareIndirectPackets(VideoCore::GpuCommandSink* rasterizer,
+                                                   const PM4CmdIndirectBuffer& packet) {
+    const auto* data = packet.Address<const u32>();
+    const u32 dwords = packet.ib_size;
+    const auto address = reinterpret_cast<VAddr>(data);
+    const u64 bytes = u64(dwords) * sizeof(u32);
+    if (bytes && (!address || address > UINT64_MAX - bytes))
+        throw std::runtime_error("Invalid indirect packet buffer range");
+    if (rasterizer && bytes) {
+        VideoCore::StreamCopyLane::Instance().DrainProducer();
+        // Synchronize before entering the child; no renderer lock may be
+        // retained across coroutine suspension or guest memory writes.
+        static_cast<void>(rasterizer->AcquireCpuAccess(address, bytes, false));
+    }
+    return {data, dwords};
+}
+
 // user_data words stay outside the graphics state stamp by contract: engines
 // rewrite them every draw, so stamping them would advance the stamp per draw
 // and starve every stamp-keyed cache, and no cache reads user_data through
@@ -293,6 +361,19 @@ SHAD_FORCE_INLINE static void CpWriteOrCopy(VideoCore::GpuCommandSink* rasterize
     }
 }
 
+// EOS/EOP writes must preserve the backend's write tracking as well as the
+// IRQ ordering. Vulkan still takes its MarkAsGuestMemoryChanged fallback.
+static void WriteFenceBacking(VideoCore::GpuCommandSink* rasterizer, void* dst, u64 data,
+                              u32 bytes) {
+    const auto address = std::bit_cast<VAddr>(dst);
+    if (rasterizer && rasterizer->TryCpWriteBacking(address, &data, bytes))
+        return;
+    if (rasterizer)
+        rasterizer->MarkAsGuestMemoryChanged(address, &data, bytes);
+    auto* memory = Core::Memory::Instance();
+    ASSERT(memory->TryWriteBacking(dst, &data, bytes));
+}
+
 Liverpool::Liverpool() {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
     // Stamp dormancy is decided before the process thread can observe work;
@@ -339,9 +420,7 @@ Liverpool::Liverpool() {
 #endif
 }
 
-Liverpool::~Liverpool() {
-    StopProcessing();
-}
+Liverpool::~Liverpool() { StopProcessing(); }
 void Liverpool::StopProcessing() {
     process_thread.request_stop();
     if (process_thread.joinable())
@@ -559,8 +638,7 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::IndirectBufferConst: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task =
-                ProcessCeUpdate({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
+            auto task = ProcessCeUpdate(PrepareIndirectPackets(rasterizer, *indirect_buffer));
             const auto task_guard = ::detail::MakeScopeGuard([&] { task.handle.destroy(); });
             RESUME_CE(task);
 
@@ -821,11 +899,14 @@ bool Liverpool::TrySetPredication(const PM4Header* header) {
     if (!address || address % alignment)
         throw std::runtime_error("Invalid SET_PREDICATION address");
     VideoCore::StreamCopyLane::Instance().DrainProducer();
-    if (rasterizer) {
-        const u64 size = operation == 1 ? num_counter_pairs * 16 :
-                         operation == 2 ? 32 : operation == 3 ? 8 : 4;
+    const u64 size = operation == 1   ? num_counter_pairs * 16
+                     : operation == 2 ? 32
+                     : operation == 3 ? 8
+                                      : 4;
+    const auto predicate_access =
+        rasterizer ? rasterizer->AcquireCpuAccess(address, size, false) : nullptr;
+    if (rasterizer && !predicate_access)
         rasterizer->PreparePredicateRead(address, size);
-    }
     bool visible{}, ready = true;
     const auto* values = reinterpret_cast<const volatile u64*>(address);
     constexpr u64 valid = u64{1} << 63;
@@ -1301,19 +1382,14 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, uin
             const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
             FenceDrainAndDownload(rasterizer);
             event_eos->SignalFence([this](void* address, u64 data, u32 num_bytes) {
-                if (rasterizer) {
-                    rasterizer->MarkAsGuestMemoryChanged(std::bit_cast<VAddr>(address), &data,
-                                                         num_bytes);
-                }
-                auto* memory = Core::Memory::Instance();
-                ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                WriteFenceBacking(rasterizer, address, data, num_bytes);
             });
             if (event_eos->command == PM4CmdEventWriteEos::Command::GdsStore) {
                 ASSERT(event_eos->size == 1);
                 if (rasterizer) {
                     rasterizer->Finish();
                     const u32 value = rasterizer->ReadDataFromGds(event_eos->gds_index);
-                    *event_eos->Address() = value;
+                    CpWriteOrCopy(rasterizer, event_eos->Address(), &value, sizeof(value));
                 }
             }
             break;
@@ -1323,12 +1399,7 @@ std::span<const u32> Liverpool::RunGraphicsPackets(std::span<const u32> dcb, uin
             FenceDrainAndDownload(rasterizer);
             event_eop->SignalFence(
                 [this](void* address, u64 data, u32 num_bytes) {
-                    if (rasterizer) {
-                        rasterizer->MarkAsGuestMemoryChanged(std::bit_cast<VAddr>(address), &data,
-                                                             num_bytes);
-                    }
-                    auto* memory = Core::Memory::Instance();
-                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                    WriteFenceBacking(rasterizer, address, data, num_bytes);
                 },
                 [] { Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop); });
             break;
@@ -1607,13 +1678,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             break;
         case PM4ItOpcode::MemSemaphore: {
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
-            if (mem_semaphore->IsSignaling()) {
-                mem_semaphore->Signal();
-            } else {
-                while (!mem_semaphore->Signaled()) {
-                    YIELD_GFX();
-                }
-                mem_semaphore->Decrement();
+            while (!ProcessMemorySemaphore(rasterizer, *mem_semaphore)) {
+                YIELD_GFX();
             }
             break;
         }
@@ -1635,23 +1701,26 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             // there are no other submits to yield to we can sleep the thread
             // instead and allow other tasks to run.
             const u64* wait_addr = wait_reg_mem->Address<u64*>();
-            if (vo_port->IsVoLabel(wait_addr) &&
+            if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
+                wait_reg_mem->function.Value() != PM4CmdWaitRegMem::Function::Always &&
+                vo_port->IsVoLabel(wait_addr) &&
                 num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                // These labels have a CPU producer in VideoOut. Don't take a
+                // renderer lock inside its wait callback.
                 if (!vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); })) {
                     FIBER_EXIT;
                     co_return;
                 }
                 break;
             }
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!WaitRegMemReady(rasterizer, *wait_reg_mem, regs.reg_array)) {
                 YIELD_GFX();
             }
             break;
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task =
-                ProcessGraphics({indirect_buffer->Address<const u32>(), indirect_buffer->ib_size});
+            auto task = ProcessGraphics(PrepareIndirectPackets(rasterizer, *indirect_buffer));
             const auto task_guard = ::detail::MakeScopeGuard([&] { task.handle.destroy(); });
             RESUME_GFX(task);
 
@@ -1768,8 +1837,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::IndirectBuffer: {
             const auto* indirect_buffer = reinterpret_cast<const PM4CmdIndirectBuffer*>(header);
-            auto task = ProcessCompute<true>(
-                {indirect_buffer->Address<const u32>(), indirect_buffer->ib_size}, vqid);
+            auto task =
+                ProcessCompute<true>(PrepareIndirectPackets(rasterizer, *indirect_buffer), vqid);
             const auto task_guard = ::detail::MakeScopeGuard([&] { task.handle.destroy(); });
             RESUME_ASC(task, vqid);
 
@@ -1925,20 +1994,15 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
         case PM4ItOpcode::MemSemaphore: {
             const auto* mem_semaphore = reinterpret_cast<const PM4CmdMemSemaphore*>(header);
-            if (mem_semaphore->IsSignaling()) {
-                mem_semaphore->Signal();
-            } else {
-                while (!mem_semaphore->Signaled()) {
-                    YIELD_ASC(vqid);
-                }
-                mem_semaphore->Decrement();
+            while (!ProcessMemorySemaphore(rasterizer, *mem_semaphore)) {
+                YIELD_ASC(vqid);
             }
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
             ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
-            while (!wait_reg_mem->Test(regs.reg_array)) {
+            while (!WaitRegMemReady(rasterizer, *wait_reg_mem, regs.reg_array)) {
                 YIELD_ASC(vqid);
             }
             break;

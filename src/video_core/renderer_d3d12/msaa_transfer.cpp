@@ -124,6 +124,20 @@ static std::string_view ResolveElementType(DXGI_FORMAT format) {
 
 bool IsIntegerResolveFormat(DXGI_FORMAT format) { return ResolveElementType(format) != "float4"; }
 
+D16AliasEncoding GetD16AliasEncoding(DXGI_FORMAT format, u32 samples) {
+    if ((samples == 2 && format == DXGI_FORMAT_R16G16_UNORM) ||
+        (samples == 4 && format == DXGI_FORMAT_R16G16B16A16_UNORM))
+        return D16AliasEncoding::Unorm16;
+    if ((samples == 2 && format == DXGI_FORMAT_R16G16_UINT) ||
+        (samples == 4 && format == DXGI_FORMAT_R16G16B16A16_UINT))
+        return D16AliasEncoding::Uint16;
+    if ((samples == 2 && format == DXGI_FORMAT_R32_UINT) ||
+        (samples == 4 && format == DXGI_FORMAT_R32G32_UINT) ||
+        (samples == 8 && format == DXGI_FORMAT_R32G32B32A32_UINT))
+        return D16AliasEncoding::PackedUint32;
+    return D16AliasEncoding::Unsupported;
+}
+
 void SetSamplePositions(ID3D12GraphicsCommandList* commands, u32 samples,
                         std::span<const D3D12_SAMPLE_POSITION> positions) {
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> extended;
@@ -217,13 +231,52 @@ MsaaTransfer::Pipeline& MsaaTransfer::GetPipeline(DXGI_FORMAT format, u32 sample
         type, type);
     source += "cbuffer State : register(b0) { uint layer; uint samples; uint selectedSample; uint "
               "unused; };\n";
-    if (alias == DepthAlias::ColorToDepth) {
+    const auto alias_encoding = GetD16AliasEncoding(format, samples);
+    const bool uint_alias = alias_encoding == D16AliasEncoding::Uint16 ||
+                            alias_encoding == D16AliasEncoding::PackedUint32;
+    if (alias != DepthAlias::None && alias_encoding == D16AliasEncoding::Unsupported)
+        throw std::runtime_error("Invalid D3D12 D16 color alias format");
+    if (alias == DepthAlias::ColorToDepth && uint_alias) {
+        source = R"(
+Texture2DArray<uint4> color : register(t0);
+cbuffer State : register(b0) { uint layer; };
+float main(float4 p : SV_Position, uint sample_id : SV_SampleIndex) : SV_Depth {
+    uint4 value = color.Load(int4(int2(p.xy), layer, 0));
+)";
+        source +=
+            alias_encoding == D16AliasEncoding::PackedUint32
+                ? "uint raw = (value[sample_id >> 1] >> ((sample_id & 1u) * 16u)) & 0xffffu;\n"
+                : "uint raw = value[sample_id];\n";
+        source += "return float(raw) / 65535.0f; }";
+    } else if (alias == DepthAlias::ColorToDepth) {
         source = R"(
 Texture2DArray<float4> color : register(t0);
 cbuffer State : register(b0) { uint layer; };
 float main(float4 p : SV_Position, uint sample_id : SV_SampleIndex) : SV_Depth {
     return color.Load(int4(int2(p.xy), layer, 0))[sample_id];
 })";
+    } else if (alias == DepthAlias::DepthToColor && uint_alias) {
+        source = R"(
+Texture2DMSArray<float> depthImage : register(t0);
+cbuffer State : register(b0) { uint layer; };
+uint LoadWord(int3 location, uint sample_id) {
+    return uint(floor(saturate(depthImage.Load(location, sample_id)) * 65535.0f + 0.5f));
+}
+uint4 main(float4 p : SV_Position) : SV_Target0 {
+    int3 location = int3(int2(p.xy), layer);
+    uint4 value = 0;
+)";
+        const bool packed = alias_encoding == D16AliasEncoding::PackedUint32;
+        const u32 lanes = packed ? samples / 2 : samples;
+        for (u32 lane = 0; lane < lanes; ++lane) {
+            if (packed)
+                source += fmt::format(
+                    "value[{}] = LoadWord(location, {}) | (LoadWord(location, {}) << 16u);\n", lane,
+                    lane * 2, lane * 2 + 1);
+            else
+                source += fmt::format("value[{}] = LoadWord(location, {});\n", lane, lane);
+        }
+        source += "return value; }";
     } else if (alias == DepthAlias::DepthToColor) {
         source = R"(
 Texture2DMSArray<float> depthImage : register(t0);
@@ -242,24 +295,34 @@ float4 main(float4 p : SV_Position) : SV_Target0 {
 Buffer<uint> fmask : register(t0);
 Texture2DMSArray<{0}> image : register(t1);
 cbuffer State : register(b0) {{
-    uint layer; uint samples; uint width; uint height; uint hasFmask;
+    uint layer; uint coverageSamples; uint width; uint height; uint hasFmask;
 }};
 {0} main(float4 p : SV_Position) : SV_Target0 {{
     uint2 xy = uint2(p.xy);
-    uint map = 0;
-    if (hasFmask)
-        map = fmask[(layer * height + xy.y) * width + xy.x];
+    uint2 map = 0;
+    if (hasFmask) {{
+        uint pixel = (layer * height + xy.y) * width + xy.x;
+        if (coverageSamples > 8) {{
+            map.x = fmask[pixel * 2];
+            map.y = fmask[pixel * 2 + 1];
+        }} else {{
+            map.x = fmask[pixel];
+        }}
+    }}
     {1}
 }})",
                              element,
                              IsIntegerResolveFormat(format) ? R"(
-    return image.Load(int3(xy, layer), map & 15);
+    return image.Load(int3(xy, layer), map.x & 15);
 )"
                                                             : R"(
     float4 color = 0;
-    const float weight = rcp(float(samples));
-    for (uint i = 0; i < samples; ++i)
-        color += weight * image.Load(int3(xy, layer), hasFmask ? ((map >> (i * 4)) & 15) : i);
+    const float weight = rcp(float(coverageSamples));
+    for (uint i = 0; i < coverageSamples; ++i) {
+        const uint packed = i < 8 ? map.x : map.y;
+        const uint fragment = hasFmask ? ((packed >> ((i & 7u) * 4u)) & 15u) : i;
+        color += weight * image.Load(int3(xy, layer), fragment);
+    }
     return color;
 )");
     } else if (resolve == ResolveMode::SrgbAverage)
@@ -364,8 +427,20 @@ float4 main(float4 p : SV_Position) : SV_Target0 {
 void MsaaTransfer::RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands,
                                              ID3D12Resource* color, ID3D12Resource* depth,
                                              Resources& resources, DXGI_FORMAT color_format,
-                                             bool to_depth) {
+                                             bool to_depth, u32 first_destination_layer,
+                                             u32 layers) {
     const auto desc = depth->GetDesc();
+    const auto color_desc = color->GetDesc();
+    const u32 input_layers = to_depth ? color_desc.DepthOrArraySize : desc.DepthOrArraySize;
+    const u32 output_layers = to_depth ? desc.DepthOrArraySize : color_desc.DepthOrArraySize;
+    if (!layers || layers > input_layers || first_destination_layer >= output_layers ||
+        layers > output_layers - first_destination_layer)
+        throw std::runtime_error("Invalid D3D12 color-depth alias layer window");
+    // Uploading untouched destination layers and the alias pass can be recorded
+    // together. The source SRV must not overwrite any generic upload descriptor.
+    if (!resources.depth_alias_descriptors.Heap())
+        resources.depth_alias_descriptors.Initialize(
+            device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, true);
     constexpr auto depth_format = DXGI_FORMAT_D16_UNORM;
     auto& pipeline = GetPipeline(color_format, desc.SampleDesc.Count, false, to_depth, to_depth,
                                  false, depth_format, ResolveMode::None, AllStencilBits,
@@ -375,29 +450,31 @@ void MsaaTransfer::RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands
     if (to_depth) {
         srv.Format = color_format;
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-        srv.Texture2DArray = {0, 1, 0, desc.DepthOrArraySize, 0, 0};
+        srv.Texture2DArray = {0, 1, 0, layers, 0, 0};
     } else {
         srv.Format = DXGI_FORMAT_R16_UNORM;
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
-        srv.Texture2DMSArray = {0, desc.DepthOrArraySize};
+        srv.Texture2DMSArray = {0, layers};
     }
-    device->CreateShaderResourceView(to_depth ? color : depth, &srv, resources.descriptors.Cpu(0));
+    device->CreateShaderResourceView(to_depth ? color : depth, &srv,
+                                     resources.depth_alias_descriptors.Cpu(0));
     commands->SetPipelineState(pipeline.state.Get());
     commands->SetGraphicsRootSignature(pipeline.root.Get());
-    ID3D12DescriptorHeap* heaps[]{resources.descriptors.Heap()};
+    ID3D12DescriptorHeap* heaps[]{resources.depth_alias_descriptors.Heap()};
     commands->SetDescriptorHeaps(1, heaps);
-    commands->SetGraphicsRootDescriptorTable(1, resources.descriptors.Gpu(0));
+    commands->SetGraphicsRootDescriptorTable(1, resources.depth_alias_descriptors.Gpu(0));
     commands->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     const D3D12_VIEWPORT viewport{0, 0, float(desc.Width), float(desc.Height), 0, 1};
     const D3D12_RECT scissor{0, 0, LONG(desc.Width), LONG(desc.Height)};
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
-    for (u32 layer = 0; layer < desc.DepthOrArraySize; ++layer) {
+    for (u32 layer = 0; layer < layers; ++layer) {
+        const u32 output_layer = first_destination_layer + layer;
         if (to_depth) {
             D3D12_DEPTH_STENCIL_VIEW_DESC view{};
             view.Format = depth_format;
             view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY;
-            view.Texture2DMSArray = {layer, 1};
+            view.Texture2DMSArray = {output_layer, 1};
             const auto target = resources.depth_targets.Cpu(layer);
             device->CreateDepthStencilView(depth, &view, target);
             commands->ClearDepthStencilView(target, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, nullptr);
@@ -406,7 +483,7 @@ void MsaaTransfer::RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands
             D3D12_RENDER_TARGET_VIEW_DESC view{};
             view.Format = color_format;
             view.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-            view.Texture2DArray = {0, layer, 1, 0};
+            view.Texture2DArray = {0, output_layer, 1, 0};
             const auto target = resources.targets.Cpu(layer);
             device->CreateRenderTargetView(color, &view, target);
             commands->OMSetRenderTargets(1, &target, FALSE, nullptr);
@@ -419,22 +496,23 @@ void MsaaTransfer::RecordColorMsaaDepthAlias(ID3D12GraphicsCommandList* commands
 void MsaaTransfer::RecordResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                                  ID3D12Resource* destination, Resources& resources,
                                  ID3D12Resource* fmask, DXGI_FORMAT format, u32 width, u32 height,
-                                 u32 first_source_layer, u32 layers) {
+                                 u32 first_source_layer, u32 layers, u32 coverage_samples) {
     RecordResolvePass(commands, source, destination, resources, fmask, format, width, height,
-                      first_source_layer, layers, ResolveMode::Fmask);
+                      first_source_layer, layers, ResolveMode::Fmask, coverage_samples);
 }
 void MsaaTransfer::RecordSrgbResolve(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                                      ID3D12Resource* destination, Resources& resources,
                                      DXGI_FORMAT format, u32 width, u32 height,
                                      u32 first_source_layer, u32 layers) {
     RecordResolvePass(commands, source, destination, resources, nullptr, format, width, height,
-                      first_source_layer, layers, ResolveMode::SrgbAverage);
+                      first_source_layer, layers, ResolveMode::SrgbAverage,
+                      source->GetDesc().SampleDesc.Count);
 }
 void MsaaTransfer::RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12Resource* source,
                                      ID3D12Resource* destination, Resources& resources,
                                      ID3D12Resource* fmask, DXGI_FORMAT format, u32 width,
                                      u32 height, u32 first_source_layer, u32 layers,
-                                     ResolveMode mode) {
+                                     ResolveMode mode, u32 coverage_samples) {
     if ((mode != ResolveMode::Fmask && fmask) || mode == ResolveMode::None)
         throw std::invalid_argument("Invalid D3D12 MSAA resolve mode or FMASK resource");
     const auto source_desc = source->GetDesc();
@@ -442,9 +520,11 @@ void MsaaTransfer::RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12
     const auto destination_desc = destination->GetDesc();
     if (source_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         destination_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || samples <= 1 ||
-        destination_desc.SampleDesc.Count != 1 || !width || !height || width != source_desc.Width ||
-        height != source_desc.Height || width > destination_desc.Width ||
-        height > destination_desc.Height || !layers ||
+        destination_desc.SampleDesc.Count != 1 || !width || !height ||
+        (fmask ? coverage_samples < samples || coverage_samples > 16
+               : coverage_samples != samples) ||
+        width != source_desc.Width || height != source_desc.Height ||
+        width > destination_desc.Width || height > destination_desc.Height || !layers ||
         first_source_layer >= source_desc.DepthOrArraySize ||
         layers > u32(source_desc.DepthOrArraySize) - first_source_layer ||
         layers > destination_desc.DepthOrArraySize)
@@ -464,7 +544,8 @@ void MsaaTransfer::RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12
     if (mode == ResolveMode::Fmask) {
         srv.Format = DXGI_FORMAT_R32_UINT;
         srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        srv.Buffer.NumElements = fmask ? width * height * layers : 1;
+        srv.Buffer.NumElements =
+            fmask ? width * height * layers * (coverage_samples > 8 ? 2u : 1u) : 1;
         device->CreateShaderResourceView(fmask, &srv, resources.resolve_descriptors.Cpu(0));
         srv.Format = format;
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
@@ -487,7 +568,7 @@ void MsaaTransfer::RecordResolvePass(ID3D12GraphicsCommandList* commands, ID3D12
     commands->RSSetViewports(1, &viewport);
     commands->RSSetScissorRects(1, &scissor);
     for (u32 layer = 0; layer < layers; ++layer) {
-        const std::array<u32, 5> constants{layer, samples, width, height, fmask ? 1u : 0u};
+        const std::array<u32, 5> constants{layer, coverage_samples, width, height, fmask ? 1u : 0u};
         commands->SetGraphicsRoot32BitConstants(0, mode == ResolveMode::Fmask ? 5 : 4,
                                                 constants.data(), 0);
         D3D12_RENDER_TARGET_VIEW_DESC view{};

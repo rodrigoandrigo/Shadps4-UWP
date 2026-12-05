@@ -726,6 +726,13 @@ void CommandRuntime::DrawClearOnly(const DrawRequest& request) {
     recording.completed = true;
 }
 void CommandRuntime::DrawImpl(const DrawRequest& request) {
+    std::optional<ProfileScope> timing;
+    const auto phase = [&](const char* name) {
+        timing.reset();
+        if (profile.enabled)
+            timing.emplace(profile, name, 128);
+    };
+    phase("runtime_preflight");
     const bool draw_enabled = request.count && request.instances;
     const bool has_color_clear =
         std::ranges::any_of(request.color_clear_buffers, [](const auto& color) {
@@ -922,8 +929,11 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         clear_request.index_address = 0;
         clear_request.index_prefix = 0;
         clear_request.index_buffer_bound = false;
+        clear_request.native_packed_index_swap = false;
         clear_request.converted_indices.clear();
         clear_request.converted_indices_are_ordinals = false;
+        clear_request.converted_indices_require_static_restart = false;
+        clear_request.converted_indices_use_programmable_fetch = false;
         clear_request.strmout = {};
         DrawImpl(clear_request);
     };
@@ -960,6 +970,20 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
          request.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP ||
          request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST ||
          request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || raster_input_has_adjacency);
+    const bool reversed_viewport =
+        request.viewport_transform && std::ranges::any_of(request.viewport_flags, [](u32 flags) {
+            return (flags & RasterizerLogic::InvertViewportDepth) != 0;
+        });
+    const bool simple_expansion_viewport =
+        request.viewport_transform &&
+        (reversed_viewport || (request.viewport_count == 1 && !request.viewport_index_enabled)) &&
+        !request.geometry && !request.hull && !request.domain && !request.flat_last &&
+        request.faces.empty() && !request.point_fill && !request.point_expand &&
+        !request.line_expand;
+    // The adjacency topology is only an input carrier for each group of four
+    // vertices. The quad GS still expands it directly, with no ordered capture.
+    const bool direct_quad_viewport =
+        request.quad_expansion && reversed_viewport && simple_expansion_viewport;
     const bool ordered_raster_replay =
         !request.faces.empty() || request.flat_last || request.viewport_transform;
     const bool expanded_face_replay = std::ranges::any_of(
@@ -996,7 +1020,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         !expanded_face_replay && (!ordered_raster_replay || !raster_input_has_adjacency);
     const bool rectangle_expansion = request.rectangles || request.quad_expansion;
     const bool allow_rectangle_index_routing =
-        rectangle_expansion && vertex_raster_input && !request.geometry && !ordered_raster_replay &&
+        rectangle_expansion && vertex_raster_input && !request.geometry &&
+        (!ordered_raster_replay || (reversed_viewport && simple_expansion_viewport)) &&
         !request.point_fill && !request.point_expand && !request.line_expand &&
         !request.depth_gated && std::ranges::none_of(request.strmout, [](const auto& slot) {
             return slot.address && slot.size;
@@ -1006,7 +1031,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                  false, native_raster_index))
         throw std::runtime_error("Guest viewport index requires native D3D12 support for this "
                                  "expansion or replay configuration");
-    if (ordered_raster_replay && !request.geometry && !request.hull && raster_input_has_adjacency)
+    if (ordered_raster_replay && !direct_quad_viewport && !request.geometry && !request.hull &&
+        raster_input_has_adjacency)
         throw std::runtime_error(
             "Ordered raster capture requires adjacency index compaction without guest GS");
     const bool stencil_replay = std::ranges::any_of(request.faces, [](const auto& face) {
@@ -1079,6 +1105,36 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                      : 0;
     const ResourceCache::Range index_range{request.index_address - request.index_prefix,
                                            index_read_count * index_bytes};
+    const bool gpu_quad_strip = request.indirect && request.indirect->quad_strip;
+    const u32 custom_restart16 =
+        request.indirect ? request.indirect->custom_restart16 : request.direct_custom_restart16;
+    const bool gpu_custom_restart = custom_restart16 != UINT32_MAX;
+    const bool wants_gpu_swap =
+        request.native_packed_index_swap || (request.indirect && request.indirect->indexed);
+    const bool gpu_halfword_swap = !gpu_quad_strip && wants_gpu_swap && index_bytes == 2 &&
+                                   !request.index_prefix &&
+                                   request.index_swap == AmdGpu::IndexSwapMode::Swap16 &&
+                                   index_range.size == u64(request.index_capacity) * 2;
+    const auto gpu_index_range =
+        gpu_quad_strip
+            ? GpuCommands::IndirectQuadStripReadRange(request.index_address, request.index_capacity,
+                                                      index_bytes, request.index_swap)
+        : gpu_custom_restart
+            ? GpuCommands::CustomRestart16ReadRange(request.index_address, request.index_capacity,
+                                                    request.index_swap)
+        : gpu_halfword_swap
+            ? GpuCommands::HalfwordIndexWordRange(request.index_address, request.index_capacity)
+            : index_range;
+    const u64 custom_restart_input_bytes =
+        GpuCommands::IndexSwapCrossesHalfwords(request.index_swap)
+            ? gpu_index_range.size
+            : u64(request.index_capacity) * 2;
+    if (((gpu_quad_strip || gpu_halfword_swap || gpu_custom_restart) && !gpu_index_range.size) ||
+        (gpu_custom_restart &&
+         (gpu_quad_strip || !request.index_buffer_bound || index_bytes != 2 ||
+          request.index_prefix || index_range.size != custom_restart_input_bytes)))
+        throw GpuDrawFallback{};
+    phase("runtime_schedule");
     MaintainMemory();
     if (!contexts.empty()) {
         std::vector<ResourceCache::Range> writes, reads;
@@ -1129,7 +1185,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         if (request.geometry)
             collect(*request.geometry, request.geometry_runtime, false);
         if (!request.clear_only && (request.index_address || request.index_buffer_bound))
-            reads.push_back(index_range);
+            reads.push_back(gpu_index_range);
         for (const auto& color : request.colors)
             writes.push_back({color.guest_address, color.guest_size});
         for (const auto& buffer : request.color_clear_buffers)
@@ -1202,6 +1258,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         if (domain_runtime.hw_stage == Shader::HwStage::Vertex)
             domain_runtime.hw.vs.clip_disable = false;
     }
+    phase("runtime_translate");
     std::optional<CompiledShader> hull, domain;
     std::vector<CompiledShader*> stages;
     std::unique_ptr<TranslatedShader> translated_hull, translated_domain;
@@ -1264,18 +1321,46 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     }
     IndexFetch index_fetch;
     const auto& index_expansion = request.expansion;
+    const bool ordinal_restart = request.converted_indices_use_programmable_fetch;
+    if (ordinal_restart) {
+        const bool adjacency_strip = request.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ ||
+                                     request.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ;
+        if (!adjacency_strip || !request.index_address || !request.index_buffer_bound ||
+            request.index_format != DXGI_FORMAT_R32_UINT || request.index_prefix ||
+            index_range.size != u64(request.count) * sizeof(u32) ||
+            request.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF ||
+            !request.converted_indices_are_ordinals ||
+            !request.converted_indices_require_static_restart ||
+            request.converted_indices.size() != request.count || request.indirect ||
+            index_expansion || request.hull)
+            throw std::runtime_error("Invalid D3D12 ordinal adjacency-strip restart");
+        // Preserve the CPU's restart boundaries: attachment writes or
+        // metadata processing must not change the source under the shader.
+        const auto aliases_attachment = [&](const VideoCore::ImageInfo& image) {
+            return image.meta_info.cmask_addr || image.meta_info.fmask_addr ||
+                   image.meta_info.htile_addr ||
+                   resources.Aliases(index_range.address, index_range.size, image.guest_address,
+                                     image.guest_size) ||
+                   resources.Aliases(index_range.address, index_range.size, image.stencil_addr,
+                                     image.stencil_size);
+        };
+        if (std::ranges::any_of(request.colors, aliases_attachment) ||
+            (request.depth_image && aliases_attachment(*request.depth_image)))
+            throw std::runtime_error(
+                "D3D12 ordinal adjacency restart requires attachment-independent indices");
+    }
     if (request.index_address || request.index_buffer_bound) {
         const u32 bytes = request.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
         const u64 size = index_range.size;
         const bool feedback = std::ranges::any_of(stage_resources, [&](const auto& range) {
-            return range.written &&
-                   resources.Aliases(index_range.address, size, range.address, range.size);
+            return range.written && resources.Aliases(gpu_index_range.address, gpu_index_range.size,
+                                                      range.address, range.size);
         });
         if (feedback && request.converted_indices_require_static_restart)
             throw std::runtime_error(
-                "D3D12 primitive restart conversion requires static index boundaries");
-        if (feedback) {
-            if (request.indirect)
+                "D3D12 adjacency restart conversion requires static index boundaries");
+        if (feedback || ordinal_restart) {
+            if (request.indirect || gpu_custom_restart)
                 throw GpuDrawFallback{};
             if (!request.converted_indices.empty() && !request.converted_indices_are_ordinals)
                 throw std::runtime_error("D3D12 coherent index conversion requires ordinals");
@@ -1293,7 +1378,15 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         }
     }
     const bool programmable_strip_cut =
-        index_fetch.address && request.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+        !ordinal_restart && index_fetch.address &&
+        request.strip_cut != D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    // Same-draw feedback must remain a live shader fetch, not a snapshot.
+    const bool quad_strip_windows = request.indirect && request.indirect->quad_strip_windows;
+    const bool gpu_packed_swap = !gpu_quad_strip && !gpu_custom_restart && !index_fetch.address &&
+                                 !index_expansion && request.index_buffer_bound && wants_gpu_swap &&
+                                 request.index_swap != AmdGpu::IndexSwapMode::None &&
+                                 !request.index_prefix && gpu_index_range.size &&
+                                 ((gpu_index_range.address | gpu_index_range.size) & 3) == 0;
     if (translated_hull) {
         auto prepared_hull =
             shaders.Prepare(std::move(translated_hull), next_bindings, stage_resources);
@@ -1376,19 +1469,27 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     stages.push_back(&vertex);
     auto end_bindings = vertex.end_bindings;
     const bool direct_rectangle_viewport =
-        request.rectangles && request.viewport_transform && request.viewport_count == 1 &&
-        !request.viewport_index_enabled && !request.geometry && !domain && !request.flat_last &&
-        request.faces.empty() && !request.point_fill && !request.point_expand &&
-        !request.line_expand && !request.rectangle_points &&
+        request.rectangles && simple_expansion_viewport &&
+        (!request.rectangle_points || reversed_viewport) &&
         (!translated_fragment ||
          !translated_fragment->shader.info.loads.GetAny(Shader::IR::Attribute::PrimitiveId));
+    const bool direct_expansion_viewport = direct_rectangle_viewport || direct_quad_viewport;
+    // A quad's auxiliary GS already exports its input primitive ID for both
+    // output triangles. RectList doesn't, so preserve its narrower eligibility.
+    if (draw_enabled && rectangle_expansion && reversed_viewport && !direct_expansion_viewport)
+        throw std::runtime_error(
+            "D3D12 reversed rectangle/quad viewport requires direct expansion");
     const bool capture_geometry =
         draw_enabled && (!request.faces.empty() || request.flat_last ||
-                         (request.viewport_transform && !direct_rectangle_viewport) ||
+                         (request.viewport_transform && !direct_expansion_viewport) ||
                          (request.geometry || domain ||
                           (request.line_expand && request.line_pattern_scale > 0 &&
                            request.line_pattern != u16(0xffff))) &&
                              (request.point_fill || request.point_expand || request.line_expand));
+    // Capture sizing and replay rely on a known draw count and instance count.
+    // Don't feed GPU-generated counts to a replay allocated for a placeholder.
+    if (request.indirect && capture_geometry)
+        throw GpuDrawFallback{};
     if (request.geometry) {
         geometry.emplace(compile_stage(std::move(translated_geometry), end_bindings,
                                        !request.viewport_transform && request.flip_y, false, false,
@@ -1470,7 +1571,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
              translated_fragment->shader.info.loads.GetAny(Shader::IR::Attribute::IsFrontFace)))
             throw std::runtime_error(
                 "D3D12 RectList point mode cannot preserve fragment primitive or face inputs");
-        const auto mode = request.quad_expansion
+        const auto mode = quad_strip_windows ? ShaderCache::RectangleMode::QuadStripWindows
+                          : request.quad_expansion
                               ? (request.quad_strip ? ShaderCache::RectangleMode::QuadStripFill
                                                     : ShaderCache::RectangleMode::QuadFill)
                           : request.rectangle_points ? ShaderCache::RectangleMode::Points
@@ -1478,7 +1580,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                               ? ShaderCache::RectangleMode::Wireframe
                               : ShaderCache::RectangleMode::Fill;
         rectangle = shaders.CompileRectangle(*vertex.binary, request.fragment_runtime.hw.fs,
-                                             request.flat_last, mode, direct_rectangle_viewport,
+                                             request.flat_last, mode, direct_expansion_viewport,
                                              bool(raster_routing.producer));
         if (!request.faces.empty()) {
             auto source = rectangle->hlsl;
@@ -1976,16 +2078,30 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                 "Ordered stencil updates require capture of fragment coverage/depth exports");
     }
     PrepareContext(stages);
+    // Dropped windows only run the internal GS. Don't change observable
+    // guest wave grouping, memory effects or atomics by selecting this variant.
+    if (quad_strip_windows && std::ranges::any_of(stages, [](const auto* stage) {
+            const auto& info = stage->info;
+            return info.uses_dma || info.has_storage_images || info.uses_shader_clock ||
+                   info.uses_lane_id || info.uses_group_quad || info.uses_group_shuffle ||
+                   info.uses_group_ballot ||
+                   info.loads.GetAny(Shader::IR::Attribute::SubgroupLtMask) ||
+                   info.loads.Get(Shader::IR::Attribute::IsHelperInvocation) ||
+                   std::ranges::any_of(info.images,
+                                       [](const auto& image) { return image.is_atomic; });
+        }))
+        throw GpuDrawFallback{};
     if (request.indirect &&
-        (request.geometry || request.hull || request.rectangles || request.quad_expansion ||
-         request.clear_depth || request.clear_stencil ||
-         std::ranges::any_of(stages, [](const auto* stage) {
+        (request.geometry || request.hull ||
+         (request.quad_strip && !gpu_quad_strip && !quad_strip_windows) || request.clear_depth ||
+         request.clear_stencil || std::ranges::any_of(stages, [](const auto* stage) {
              return std::ranges::any_of(stage->info.buffers,
                                         [](const auto& buffer) { return buffer.is_written; }) ||
                     std::ranges::any_of(stage->info.images,
                                         [](const auto& image) { return image.is_written; });
          })))
         throw GpuDrawFallback{};
+    phase("runtime_bindings");
     ResourceBindings bindings{device,
                               resources,
                               images,
@@ -1999,6 +2115,11 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     Shader::Gcn::FetchShaderData fetch;
     if (!vertex.info.has_inline_fetch_shader)
         Shader::Gcn::ParseFetchShader(vertex.info, fetch);
+    if (ordinal_restart && std::ranges::any_of(fetch.attributes, [](const auto& attribute) {
+            return attribute.GetStepRate() == Shader::Gcn::VertexAttribute::None;
+        }))
+        throw std::runtime_error(
+            "D3D12 ordinal adjacency restart requires shader-based per-vertex fetch");
     std::vector<AmdGpu::Buffer> vertex_sharps;
     const auto binding_ranges = bindings.AccessRanges(request.border_colors);
     auto access_ranges = binding_ranges;
@@ -2056,17 +2177,20 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         gpu_ranges.push_back({indirect.address, argument_bytes});
         gpu_ranges.push_back({indirect.count_address, indirect.count_address ? 4u : 0u});
     }
-    if (index_expansion && !index_fetch.address &&
-        (request.index_address || request.index_buffer_bound))
-        gpu_ranges.push_back(index_range);
+    if (gpu_quad_strip || gpu_custom_restart || gpu_packed_swap ||
+        (index_expansion && !index_fetch.address &&
+         (request.index_address || request.index_buffer_bound)))
+        gpu_ranges.push_back(gpu_index_range);
     access_ranges.insert(access_ranges.end(), gpu_ranges.begin(), gpu_ranges.end());
     resources.BeginBatch();
     BeginImages();
+    phase("runtime_sync");
     auto cpu_ranges = bindings.CpuRanges(request.border_colors);
     for (const auto& sharp : vertex_sharps)
         cpu_ranges.push_back(
             {sharp.base_address, u64(sharp.num_records) * std::max<u32>(1, sharp.stride)});
-    if ((!index_fetch.address || programmable_strip_cut) &&
+    if (!gpu_packed_swap && !gpu_quad_strip && !gpu_custom_restart &&
+        (!index_fetch.address || programmable_strip_cut) &&
         (request.index_address || request.index_buffer_bound))
         cpu_ranges.push_back(index_range);
     for (u32 i = 0; i < request.color_clear_buffers.size(); ++i) {
@@ -2111,10 +2235,16 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                HasExclusiveAttachmentRanges(resources, destination, image_ranges, cpu_ranges,
                                             gpu_ranges);
     };
-    bindings.PrepareImages([&](ImageCache::Image& source, ImageCache::Image& destination) {
-        return (!source.info.props.is_depth || source.msaa) && !destination.info.props.is_depth &&
-               can_migrate(destination) && MigrateResidentImage(source, destination);
-    });
+    phase("runtime_image_views");
+    bindings.PrepareImages(
+        [&](ImageCache::Image& source, ImageCache::Image& destination) {
+            return (!source.info.props.is_depth || source.msaa) &&
+                   !destination.info.props.is_depth && can_migrate(destination) &&
+                   MigrateResidentImage(source, destination);
+        },
+        [&](const ImageCache::Image& source) {
+            return can_migrate(source) && CanReadResidentColorMip(source);
+        });
 
     const ImageCache::ImageMigration migrate_attachment = [&](ImageCache::Image& source,
                                                               ImageCache::Image& destination) {
@@ -2305,12 +2435,20 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     for (auto* color : colors)
         synchronize_sample_positions(color);
     synchronize_sample_positions(depth);
+    // access_ranges was collected before the resident mip owners were selected.
+    bindings.AppendResidentMipRanges(access_ranges);
+    phase("runtime_ownership");
     const auto memory_access = acquire_memory ? acquire_memory(access_ranges) : nullptr;
+    phase("runtime_buffer_views");
+    if (!memory_access && bindings.HasResidentColorMips())
+        bindings.PrepareImages();
     for (u32 i = 0; i < request.color_clear_buffers.size(); ++i)
         MaterializeColorClearImpl(request.color_clear_buffers[i], request.colors[i]);
-    resources.PrepareViews(bindings.GuestRanges());
+    bindings.PrepareBuffers();
+    resources.PrepareViews(bindings.BufferRanges());
     std::vector<ResourceCache::View> gpu_views;
-    if (draw_enabled && (request.indirect || index_expansion)) {
+    if (draw_enabled &&
+        (request.indirect || index_expansion || gpu_packed_swap || gpu_custom_restart)) {
         resources.PrepareViews(gpu_ranges);
         gpu_views = resources.GetViews(gpu_ranges);
         for (const auto& view : gpu_views)
@@ -2318,10 +2456,29 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                     return segment.offset != view.offset + segment.address - view.guest_address;
                 }))
                 throw GpuDrawFallback{};
+        const bool quad_gpu_read =
+            index_expansion &&
+            index_expansion->mode == GpuCommands::Expansion::QuadStripAdjacency &&
+            request.index_buffer_bound && !index_fetch.address;
+        if (gpu_packed_swap || gpu_quad_strip || gpu_custom_restart || quad_gpu_read) {
+            if (gpu_views.empty())
+                throw GpuDrawFallback{};
+            const auto& index_view = gpu_views.back();
+            if (!index_view.buffer || index_view.guest_address != gpu_index_range.address ||
+                index_view.size != gpu_index_range.size || (index_view.offset & 3) ||
+                index_view.offset > UINT32_MAX - gpu_index_range.size)
+                throw GpuDrawFallback{};
+        }
         gpu_commands.Initialize(device, shaders);
+        const u32 index_elements =
+            gpu_quad_strip       ? GpuCommands::IndirectQuadStripIndexCount(request.index_capacity)
+            : gpu_custom_restart ? request.index_capacity
+            : gpu_packed_swap    ? u32(gpu_index_range.size / 4)
+            : index_expansion    ? index_expansion->output_count
+                                 : 0;
         gpu_commands.Prepare(
             request.indirect ? IndirectBatchPolicy::At(request.indirect->count, 0).count : 0,
-            index_expansion ? index_expansion->output_count : 0);
+            index_elements);
     }
     u64 input_bytes{};
     const auto upload_contents = [&](std::span<const u8> contents) -> ID3D12Resource* {
@@ -2353,6 +2510,11 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             throw std::runtime_error("Invalid D3D12 guest input buffer");
         bindings.ValidateInputRange(address, size);
         const ResourceCache::Range range{address, size};
+        if (size <= 4096 && !resources.HasPendingWrites(address, size)) {
+            std::vector<u8> contents(size);
+            read(address, contents);
+            return upload_contents(contents)->GetGPUVirtualAddress();
+        }
         auto view = inputs.GetViews({&range, 1}).front();
         if (!view.buffer || view.offset % alignof(u32) != 0 ||
             std::ranges::any_of(view.segments, [&](const auto& part) {
@@ -2437,7 +2599,18 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     D3D12_INDEX_BUFFER_VIEW index_view{};
     const bool indexed = index_expansion || request.index_address || request.index_buffer_bound ||
                          !request.converted_indices.empty();
-    if (index_expansion) {
+    if (gpu_quad_strip) {
+        index_view = {gpu_commands.Indices()->GetGPUVirtualAddress(),
+                      GpuCommands::IndirectQuadStripIndexCount(request.index_capacity) * 4,
+                      DXGI_FORMAT_R32_UINT};
+    } else if (gpu_custom_restart) {
+        index_view = {gpu_commands.Indices()->GetGPUVirtualAddress(), request.index_capacity * 4,
+                      DXGI_FORMAT_R32_UINT};
+    } else if (gpu_packed_swap) {
+        const u64 first_byte = index_range.address - gpu_index_range.address;
+        index_view = {gpu_commands.Indices()->GetGPUVirtualAddress() + first_byte,
+                      u32(index_range.size), request.index_format};
+    } else if (index_expansion) {
         index_view = {gpu_commands.Indices()->GetGPUVirtualAddress(),
                       index_expansion->output_count * 4, DXGI_FORMAT_R32_UINT};
     } else if (programmable_strip_cut) {
@@ -2585,7 +2758,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         D3D12_ROOT_PARAMETER parameter{};
         parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
         parameter.Descriptor = {0, 102};
-        parameter.ShaderVisibility = direct_rectangle_viewport ? D3D12_SHADER_VISIBILITY_GEOMETRY
+        parameter.ShaderVisibility = direct_expansion_viewport ? D3D12_SHADER_VISIBILITY_GEOMETRY
                                                                : D3D12_SHADER_VISIBILITY_VERTEX;
         parameters.push_back(parameter);
     }
@@ -2877,7 +3050,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             bytes *= factor;
         }
         gpu_commands.Initialize(device, shaders);
-        if (!request.indirect && !request.expansion)
+        if (!request.indirect && !index_expansion && !gpu_packed_swap && !gpu_custom_restart)
             gpu_commands.Prepare(1, 0);
         if ((request.line_expand ||
              std::ranges::any_of(request.faces,
@@ -3042,6 +3215,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         fragment->binary = shaders.CompileFragmentInterface(fragment->binary, *producer);
         desc.PS = {fragment->binary->dxil.data(), fragment->binary->dxil.size()};
     }
+    phase("runtime_pipeline");
     const bool first_pipeline = pipelines.lower_bound(std::vector<u8>{1}) == pipelines.end();
     if (first_pipeline)
         LOG_INFO(Core, "[UWP stage] first graphics pipeline creation begin");
@@ -3174,6 +3348,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         LOG_INFO(Core, "[UWP stage] first graphics allocator reset completed");
     device.CheckResult(commands->Reset(allocator.Get(), nullptr),
                        L"Native graphics command list Reset");
+    phase("runtime_uploads");
     buffer_commands_open = true;
     struct BufferScope {
         bool& open;
@@ -3193,7 +3368,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
         }
         inputs.Barrier(buffer, commands.Get(), D3D12_RESOURCE_STATE_GENERIC_READ);
     }
-    if (draw_enabled && (request.indirect || index_expansion)) {
+    if (draw_enabled &&
+        (request.indirect || index_expansion || gpu_packed_swap || gpu_custom_restart)) {
         for (const auto& view : gpu_views)
             if (view.buffer)
                 resources.Upload(*view.buffer, commands.Get());
@@ -3209,9 +3385,27 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                     resources.Barrier(count, commands.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
             } else {
-                gpu_commands.RecordArguments(commands.Get(), *request.indirect, gpu_views[0],
-                                             gpu_views[1], 0, request.indirect->count, false);
+                const u32 group_vertices = request.quad_expansion ? 4u
+                                           : request.rectangles   ? 3u
+                                                                  : 0u;
+                gpu_commands.RecordArguments(
+                    commands.Get(), *request.indirect, gpu_views[0], gpu_views[1], group_vertices,
+                    request.index_capacity,
+                    gpu_quad_strip || gpu_custom_restart || gpu_packed_swap ? &gpu_views.back()
+                                                                            : nullptr,
+                    u32(request.index_swap), index_bytes,
+                    (gpu_quad_strip || gpu_custom_restart)
+                        ? u32(request.index_address - gpu_index_range.address)
+                        : 0);
             }
+        } else if (gpu_custom_restart) {
+            gpu_commands.RecordCustomRestart16(commands.Get(), gpu_views.back(),
+                                               request.index_capacity,
+                                               u32(request.index_address - gpu_index_range.address),
+                                               u32(request.index_swap), custom_restart16);
+        } else if (gpu_packed_swap) {
+            gpu_commands.RecordPackedIndexSwap(commands.Get(), gpu_views.back(),
+                                               u32(request.index_swap));
         } else if (index_expansion) {
             const bool read_indices =
                 !index_fetch.address && (request.index_address || request.index_buffer_bound);
@@ -3344,7 +3538,9 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                                 stencil_view);
     }
     Shader::PushData push = request.push;
+    phase("runtime_descriptor_upload");
     bindings.Upload(commands.Get(), push, request.clip_planes, request.border_colors, read, gds);
+    phase("runtime_issue");
     if (capture_geometry) {
         const auto output = gpu_commands.BeginGeometry(commands.Get());
         commands->SOSetTargets(0, 1, &output);
@@ -3368,7 +3564,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     if (depth_bounds_commands)
         depth_bounds_commands->OMSetDepthBounds(native_depth_bounds.min, native_depth_bounds.max);
     bindings.Bind(commands.Get(), true, resource_slot, sampler_slot);
-    if (direct_rectangle_viewport)
+    if (direct_expansion_viewport)
         commands->SetGraphicsRootConstantBufferView(viewport_slot, viewport_data);
     commands->IASetPrimitiveTopology(request.topology);
     commands->IASetVertexBuffers(0, vertices.size(), vertices.data());
@@ -3389,9 +3585,19 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             for (u32 first = 0; first < request.indirect->count;) {
                 const auto batch = IndirectBatchPolicy::At(request.indirect->count, first);
                 const bool count_is_snapshot = request.indirect->count_address != 0;
-                gpu_commands.RecordArguments(commands.Get(), *request.indirect, gpu_views[0],
-                                             gpu_views[1], batch.first, batch.count,
-                                             count_is_snapshot);
+                gpu_commands.RecordArguments(
+                    commands.Get(), *request.indirect, gpu_views[0], gpu_views[1],
+                    request.quad_expansion ? 4u
+                    : request.rectangles   ? 3u
+                                           : 0u,
+                    request.index_capacity,
+                    (gpu_quad_strip || gpu_custom_restart || gpu_packed_swap) ? &gpu_views.back()
+                                                                              : nullptr,
+                    u32(request.index_swap), index_bytes,
+                    (gpu_quad_strip || gpu_custom_restart)
+                        ? u32(request.index_address - gpu_index_range.address)
+                        : 0,
+                    batch.first, batch.count, count_is_snapshot);
                 commands->SetPipelineState(active_draw_pipeline);
                 gpu_commands.Execute(commands.Get(), root.Get(), indexed_draw, batch.count);
                 first += batch.count;
@@ -3583,7 +3789,8 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
     }
     if (draw_enabled && request.indirect)
         ++(coordinator ? coordinator : this)->async_statistics.gpu_draw_batches;
-    if (draw_enabled && index_expansion)
+    if (draw_enabled &&
+        (index_expansion || gpu_packed_swap || gpu_quad_strip || gpu_custom_restart))
         ++(coordinator ? coordinator : this)->async_statistics.gpu_index_expansions;
     if (draw_enabled)
         for (u32 slot = 0; slot < colors.size(); ++slot)
@@ -3621,6 +3828,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
                                  {"depth_function", u32(desc.DepthStencilState.DepthFunc)},
                                  {"blend_constant", request.blend_factor}};
             event["direct_rectangle_viewport"] = direct_rectangle_viewport;
+            event["direct_quad_viewport"] = direct_quad_viewport;
             event["geometry_capture"] = capture_geometry;
             event["rasterizer"] = {{"cull", u32(desc.RasterizerState.CullMode)},
                                    {"fill", u32(desc.RasterizerState.FillMode)},
@@ -3722,6 +3930,7 @@ void CommandRuntime::DrawImpl(const DrawRequest& request) {
             LOG_ERROR(Render, "Native draw trace failed: {}", error.what());
         }
     }
+    phase("runtime_publish");
     resources.PrepareDownload(commands.Get());
     images.PrepareDownloads(commands.Get());
     EndGpuTiming();

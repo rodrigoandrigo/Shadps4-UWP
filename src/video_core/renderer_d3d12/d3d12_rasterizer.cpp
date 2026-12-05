@@ -390,6 +390,7 @@ std::optional<Shader::Gcn::FetchShaderData> SynchronizeFetchInputs(Core::MemoryM
                              [](u32 word) { return (word & FetchCallMask) == FetchCall; }))
         return std::nullopt;
 
+    ProfileScope fetch_time{profile, "fetch_inputs", 128};
     Shader::Info info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, program.Params()};
     info.has_fetch_shader = true;
     std::optional<FetchShaderData> last_fetch;
@@ -407,18 +408,37 @@ std::optional<Shader::Gcn::FetchShaderData> SynchronizeFetchInputs(Core::MemoryM
         if (!address || address % sizeof(u32))
             throw std::runtime_error("Invalid D3D12 fetch shader code address");
         constexpr u32 MaxFetchWords = 4096;
-        const auto words = MappedIndexCount(memory, address, MaxFetchWords, sizeof(u32));
-        const auto code_access =
-            words ? runtime.AcquireCpuAccess(address, u64(words) * sizeof(u32), false) : nullptr;
+        const auto words = ProfileSample(profile, "fetch_mapped", 128, [&] {
+            return MappedIndexCount(memory, address, MaxFetchWords, sizeof(u32));
+        });
+        const u32 available_words = words ? words : MaxFetchWords;
+        u32 fetch_words = std::min(available_words, 64u);
+        std::shared_ptr<void> code_access;
         FetchShaderData fetch;
-        if (!ParseFetchShader(info, fetch, words ? words : MaxFetchWords))
-            throw std::runtime_error("D3D12 fetch shader exceeds its mapped code range");
+        for (;;) {
+            code_access = ProfileSample(profile, "fetch_sync", 128, [&]() -> std::shared_ptr<void> {
+                if (words &&
+                    memory.NeedsGpuSynchronization(address, u64(fetch_words) * sizeof(u32), false))
+                    return runtime.AcquireCpuAccess(address, u64(fetch_words) * sizeof(u32), false);
+                return {};
+            });
+            if (ProfileSample(profile, "fetch_parse", 128,
+                              [&] { return ParseFetchShader(info, fetch, fetch_words); }))
+                break;
+            if (fetch_words == available_words)
+                throw std::runtime_error("D3D12 fetch shader exceeds its mapped code range");
+            code_access.reset();
+            fetch_words = std::min(available_words, fetch_words * 2);
+        }
         last_fetch = fetch;
         for (const auto& attribute : fetch.attributes) {
             const auto descriptor = attribute.DescriptorAddress(info);
-            if (descriptor)
-                static_cast<void>(
-                    runtime.AcquireCpuAccess(descriptor, sizeof(AmdGpu::Buffer), false));
+            ProfileSample(profile, "fetch_descriptor_sync", 128, [&] {
+                if (descriptor &&
+                    memory.NeedsGpuSynchronization(descriptor, sizeof(AmdGpu::Buffer), false))
+                    static_cast<void>(
+                        runtime.AcquireCpuAccess(descriptor, sizeof(AmdGpu::Buffer), false));
+            });
         }
     }
     return last_fetch;
@@ -635,7 +655,7 @@ void Rasterizer::InitializeRuntime(CommandRuntime& target) {
         std::vector<Core::MemoryManager::GpuImageWatch> ranges;
         for (const auto& watch : watches)
             ranges.push_back({watch.address, watch.size, watch.dirty});
-        memory.SetGpuImageWatches(ranges);
+        ProfileSample(profile, "image_watches", 128, [&] { memory.SetGpuImageWatches(ranges); });
     });
     if (!recovery_enabled)
         target.EnableAsync(
@@ -761,6 +781,17 @@ void Rasterizer::Read(VAddr address, std::span<u8> data) {
         throw std::runtime_error("Guest memory read range overflow");
     memory.CopySparseMemory(address, data.data(), data.size());
 }
+void Rasterizer::ReadForCommand(VAddr address, std::span<u8> data) {
+    if (data.empty())
+        return;
+    if (address > UINT64_MAX - data.size())
+        throw std::runtime_error("Guest command read range overflow");
+    // Render cache callbacks still use the raw Read path, otherwise a download
+    // could re-enter the very same ownership synchronization.
+    Core::MemoryManager::GuestCopyScope scope{&memory};
+    const auto access = runtime->AcquireCpuAccess(address, data.size(), false);
+    Read(address, data);
+}
 void Rasterizer::Write(VAddr address, std::span<const u8> data) {
     ++write_generation;
     if (address > UINT64_MAX - data.size() ||
@@ -802,18 +833,19 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     Execute([&] { DispatchIndirectImpl(address, offset, size); });
 }
 void Rasterizer::DispatchIndirectImpl(VAddr address, u32 offset, u32 size) {
-    if (size < 12 || address > UINT64_MAX - offset)
+    if (size < 12 || address > UINT64_MAX - offset || address + offset > UINT64_MAX - 12)
         throw std::runtime_error("Invalid guest indirect dispatch range");
+    const auto arguments = address + offset;
     Core::MemoryManager::GuestCopyScope scope{&memory};
-    if (address + offset && !((address + offset) & 3)) {
+    if (arguments && !(arguments & 3)) {
         try {
-            Dispatch({1, 1, 1}, address + offset);
+            Dispatch({1, 1, 1}, arguments);
             return;
         } catch (const GpuDrawFallback&) {
         }
     }
     std::array<u32, 3> groups;
-    Read(address + offset, {reinterpret_cast<u8*>(groups.data()), sizeof(groups)});
+    ReadForCommand(arguments, {reinterpret_cast<u8*>(groups.data()), sizeof(groups)});
     Dispatch(groups);
 }
 void Rasterizer::Draw(bool indexed, u32 index_offset) {
@@ -829,6 +861,13 @@ void Rasterizer::Draw(bool indexed, u32 index_offset) {
 }
 void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<IndirectDraw> indirect,
                           bool gpu_conversion) {
+    std::optional<ProfileScope> preparation;
+    const auto phase = [&](const char* name) {
+        preparation.reset();
+        if (profile.enabled)
+            preparation.emplace(profile, name, 128);
+    };
+    phase("draw_state");
     if (!logged_draw) {
         logged_draw = true;
         LOG_INFO(Core, "[UWP stage] first native draw");
@@ -854,7 +893,8 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             if (regs.color_buffers[i])
                 runtime->MaterializeColorClear(
                     regs.color_buffers[i],
-                    VideoCore::ImageInfo{regs.color_buffers[i], liverpool.last_cb_extent[i]});
+                    VideoCore::ImageInfo{regs.color_buffers[i], liverpool.last_cb_extent[i]}, false,
+                    i == 0 && uses_fmask);
         const VideoCore::ImageInfo source{source_buffer, liverpool.last_cb_extent[0]};
         const VideoCore::ImageInfo destination{destination_buffer, liverpool.last_cb_extent[1]};
         runtime->Resolve(source, destination, source_buffer.BaseSlice(),
@@ -951,6 +991,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             color_writes_suppressed = off_depth_pass;
         }
     }
+    phase("draw_programs");
     const bool has_geometry = regs.stage_enable.IsStageEnabled(u32(Shader::HwStage::Geometry));
     const bool tessellation = regs.stage_enable.IsStageEnabled(u32(Shader::HwStage::Local));
     const bool adjacency_list = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineList ||
@@ -1004,6 +1045,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         color_writes_unconditional = false;
         depth_gated = false;
     }
+    phase("draw_state_setup");
     CommandRuntime::DrawRequest draw{vs.Params(), ps.Params()};
     draw.rasterizer_discard = regs.clipper_control.dx_rasterization_kill;
     draw.samples = regs.aa_config.NumSamples();
@@ -1647,21 +1689,44 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         viewport.MaxDepth = std::clamp(far_depth, 0.f, 1.f);
         if (near_depth <= far_depth || inverted_viewport_depth_supported)
             return;
-        // These draws already have a lossless primitive capture path. Swap
-        // endpoints and reverse clip-space Z on playback, not in guest VS.
-        const bool strip = regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip;
+        // Swap endpoints and reverse clip-space Z after guest shading: in
+        // ordered replay, or directly after the rectangle helper reconstructs its corners.
+        using Primitive = AmdGpu::PrimitiveType;
+        const auto primitive = regs.primitive_type;
+        const bool strip =
+            primitive == Primitive::TriangleStrip || primitive == Primitive::LineStrip;
         const bool index_order = !indexed || !regs.enable_primitive_restart ||
                                  CanUseNativeStripCut(indexed, regs.enable_primitive_restart, strip,
                                                       regs.primitive_restart_index);
-        const bool supported =
-            !clip_disabled && draw.rasterizer.DepthClipEnable && !has_geometry && !tessellation &&
-            !face_passes && !point_face && !line_expand &&
-            polygon_mode == AmdGpu::PolygonMode::Fill && !polygon.NeedsBias() && !depth_gated &&
-            !strmout_buffer_mask && index_order &&
-            (strip || regs.primitive_type == AmdGpu::PrimitiveType::TriangleList);
+        const bool triangles =
+            primitive == Primitive::TriangleList || primitive == Primitive::TriangleStrip;
+        const bool raster_indices = regs.vs_output_control.vs_out_misc_enable &&
+                                    (regs.vs_output_control.use_vtx_viewport_idx ||
+                                     regs.vs_output_control.use_vtx_render_target_idx);
+        // With no routed indices, capture preserves one record per point or
+        // one assembled pair per line. Point expansion happens after Z reversal.
+        // Don't extend this to promoted flat-last lines or expanded edges.
+        const bool simple_non_polygons =
+            !raster_indices && (primitive == Primitive::PointList ||
+                                (!wants_flat_last && (primitive == Primitive::LineList ||
+                                                      primitive == Primitive::LineStrip)));
+        const bool direct_rectangle =
+            primitive == Primitive::RectList && !wants_flat_last &&
+            (polygon_mode == AmdGpu::PolygonMode::Fill || rectangle_wireframe || rectangle_points);
+        const bool direct_quad =
+            !wants_flat_last && polygon_mode == AmdGpu::PolygonMode::Fill &&
+            (primitive == Primitive::QuadList || primitive == Primitive::QuadStrip);
+        const bool supported = !clip_disabled && draw.rasterizer.DepthClipEnable && !has_geometry &&
+                               !tessellation && !face_passes && !line_expand &&
+                               !polygon.NeedsBias() && !depth_gated && !strmout_buffer_mask &&
+                               index_order &&
+                               (direct_rectangle || direct_quad ||
+                                (!point_face && polygon_mode == AmdGpu::PolygonMode::Fill &&
+                                 (triangles || simple_non_polygons)));
         if (!supported)
             throw std::runtime_error("Guest reversed viewport depth requires native support");
-        if (indirect && indirect->gpu)
+        if (indirect && indirect->gpu && !direct_rectangle &&
+            !(direct_quad && primitive == Primitive::QuadList))
             throw GpuDrawFallback{};
         std::swap(viewport.MinDepth, viewport.MaxDepth);
         draw.viewport_flags[index] |= RasterizerLogic::InvertViewportDepth;
@@ -1999,6 +2064,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             throw std::runtime_error("D3D12 fetch offset SGPR exceeds user data");
         return vs.user_data[index];
     };
+    phase("draw_index_setup");
     const auto direct_offsets =
         !indirect && vertex_fetch
             ? DrawOffsetPolicy::ResolveDirectDrawOffsets(
@@ -2017,11 +2083,11 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         runtime->Draw(draw);
         return;
     }
-    const bool native_strip_topology =
-        regs.primitive_type == AmdGpu::PrimitiveType::LineStrip ||
-        regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip ||
-        regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
-        regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
+    const bool adjacency_strip = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
+                                 regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
+    const bool native_strip_topology = adjacency_strip ||
+                                       regs.primitive_type == AmdGpu::PrimitiveType::LineStrip ||
+                                       regs.primitive_type == AmdGpu::PrimitiveType::TriangleStrip;
     const bool native_strip_restart = CanUseNativeStripCut(
         indexed, primitive_restart, native_strip_topology, regs.primitive_restart_index);
     if (indexed) {
@@ -2059,14 +2125,6 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         draw.index_swap = regs.index_buffer_type.swap_mode;
         draw.base_vertex =
             indirect ? indirect->base_vertex : static_cast<s32>(direct_offsets.vertex);
-        const bool adjacency_strip = regs.primitive_type == AmdGpu::PrimitiveType::AdjLineStrip ||
-                                     regs.primitive_type == AmdGpu::PrimitiveType::AdjTriangleStrip;
-        if (primitive_restart && adjacency_strip && !native_strip_restart) {
-            if (regs.primitive_restart_index != 0xffff &&
-                regs.primitive_restart_index != UINT32_MAX)
-                throw std::runtime_error(
-                    "D3D12 custom guest restart index requires primitive conversion");
-        }
         if (native_strip_restart)
             draw.strip_cut = size == 2 ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
                                        : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
@@ -2123,10 +2181,15 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
     const bool wire_expand_conv = !face_passes && !has_geometry && !tessellation && line_expand &&
                                   !draw.flat_last && !line_primitive &&
                                   polygon_mode == AmdGpu::PolygonMode::Line;
+    const bool reversed_expansion_viewport =
+        std::ranges::any_of(draw.viewport_flags, [](u32 flags) {
+            return (flags & RasterizerLogic::InvertViewportDepth) != 0;
+        });
     draw.quad_expansion = !has_geometry && !tessellation && !face_passes && !point_face &&
                           !point_cpu && !contour && !line_expand && !draw.flat_last &&
-                          !draw.viewport_transform && !strmout_buffer_mask && !depth_gated &&
-                          !wants_flat_last && polygon_mode == AmdGpu::PolygonMode::Fill &&
+                          (!draw.viewport_transform || reversed_expansion_viewport) &&
+                          !strmout_buffer_mask && !depth_gated && !wants_flat_last &&
+                          polygon_mode == AmdGpu::PolygonMode::Fill &&
                           (regs.primitive_type == AmdGpu::PrimitiveType::QuadList ||
                            regs.primitive_type == AmdGpu::PrimitiveType::QuadStrip);
     draw.quad_strip = regs.primitive_type == AmdGpu::PrimitiveType::QuadStrip;
@@ -2134,29 +2197,197 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         draw.topology = D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ;
         draw.topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
     }
-    const bool convert = regs.primitive_type == AmdGpu::PrimitiveType::LineLoop ||
-                         regs.primitive_type == AmdGpu::PrimitiveType::TriangleFan ||
-                         regs.primitive_type == AmdGpu::PrimitiveType::Polygon ||
-                         regs.primitive_type == AmdGpu::PrimitiveType::QuadList ||
-                         regs.primitive_type == AmdGpu::PrimitiveType::QuadStrip || point_cpu ||
-                         contour || compact_adjacency || provoking_lines ||
-                         (remap_provoking && polygonal) || wire_expand_conv ||
-                         (depth_gated && !has_geometry && !tessellation) ||
-                         (indexed && primitive_restart && !native_strip_restart);
+    // A direct draw already knows its count. Trim an incomplete tail before
+    // checking the index view, so an unused final R16 in a strip does not
+    // force GPU expansion to load a partial DWORD.
+    const u32 index_bytes = draw.index_format == DXGI_FORMAT_R16_UINT ? 2u : 4u;
+    const u32 complete_quad_input = draw.count & ~(draw.quad_strip ? 1u : 3u);
+    const auto fully_mapped_quad_stream = [&](u32 count) {
+        return !indexed || (draw.index_address && !draw.index_prefix &&
+                            draw.index_capacity >= count && draw.index_read_count >= count &&
+                            ((draw.index_address | (u64(count) * index_bytes)) & 3u) == 0);
+    };
+    const bool direct_quad_groups = !indirect && gpu_conversion && draw.quad_expansion &&
+                                    !regs.enable_primitive_restart && complete_quad_input >= 4 &&
+                                    draw.count <= 4 * 1024 * 1024 &&
+                                    fully_mapped_quad_stream(complete_quad_input);
+    if (direct_quad_groups) {
+        draw.count = complete_quad_input;
+        if (indexed) {
+            draw.index_capacity = complete_quad_input;
+            draw.index_read_count = complete_quad_input;
+        }
+    }
+    // Native line adjacency already consumes disjoint four-vertex groups.
+    // QuadStrip instead expands overlapping groups, directly or in two shared
+    // streams for indexed GPU indirect draws.
+    const bool native_quad_list = draw.quad_expansion && !draw.quad_strip &&
+                                  (direct_quad_groups || (indirect && indirect->gpu));
+    const auto quad_strip_read = GpuCommands::IndirectQuadStripReadRange(
+        draw.index_address, draw.index_capacity, index_bytes, draw.index_swap);
+    const bool gpu_quad_strip =
+        indirect && indirect->gpu && indexed && draw.quad_expansion && draw.quad_strip &&
+        !regs.enable_primitive_restart && !draw.index_prefix &&
+        draw.index_read_count == draw.index_capacity && draw.index_capacity == draw.count &&
+        quad_strip_read.size &&
+        ((quad_strip_read.address == draw.index_address &&
+          quad_strip_read.size == u64(draw.index_read_count) * index_bytes) ||
+         MappedIndexCount(memory, quad_strip_read.address, quad_strip_read.size / 4, 4) ==
+             quad_strip_read.size / 4);
+    const bool quad_strip_windows = indirect && indirect->gpu && !indexed && draw.quad_expansion &&
+                                    draw.quad_strip && !regs.enable_primitive_restart;
+    const bool preserve_native_restart_shape =
+        (!has_geometry || adjacency_strip) && !tessellation && !strmout_buffer_mask &&
+        !face_passes && !depth_gated && !point_face && !line_expand && !draw.flat_last &&
+        !draw.viewport_transform;
+    const bool direct_custom_restart =
+        !indirect && gpu_conversion && preserve_native_restart_shape && !draw.clear_depth &&
+        !draw.clear_stencil &&
+        std::ranges::none_of(draw.color_clear_buffers, [](const auto& color) {
+            return color.info.fast_clear && color.cmask_base_address;
+        });
+    const bool exact_custom_restart = indexed && native_strip_topology &&
+                                      regs.enable_primitive_restart && !native_strip_restart &&
+                                      draw.index_capacity == draw.count && draw.index_capacity &&
+                                      draw.index_capacity <= 4 * 1024 * 1024;
+    const bool exact_custom_restart16 = exact_custom_restart &&
+                                        draw.index_format == DXGI_FORMAT_R16_UINT &&
+                                        regs.primitive_restart_index < UINT16_MAX;
+    const bool custom_restart_candidate = exact_custom_restart16 && !draw.index_prefix &&
+                                          (direct_custom_restart || (indirect && indirect->gpu));
+    const auto custom_restart_range =
+        custom_restart_candidate ? GpuCommands::CustomRestart16ReadRange(
+                                       draw.index_address, draw.index_capacity, draw.index_swap)
+                                 : ResourceCache::Range{};
+    const bool topology_conversion =
+        regs.primitive_type == AmdGpu::PrimitiveType::LineLoop ||
+        regs.primitive_type == AmdGpu::PrimitiveType::TriangleFan ||
+        regs.primitive_type == AmdGpu::PrimitiveType::Polygon ||
+        (regs.primitive_type == AmdGpu::PrimitiveType::QuadList && !native_quad_list) ||
+        (regs.primitive_type == AmdGpu::PrimitiveType::QuadStrip && !gpu_quad_strip &&
+         !quad_strip_windows) ||
+        point_cpu || contour || compact_adjacency || provoking_lines ||
+        (remap_provoking && polygonal) || wire_expand_conv ||
+        (depth_gated && !has_geometry && !tessellation);
+    const auto halfword_word_range =
+        indexed && draw.index_format == DXGI_FORMAT_R16_UINT &&
+                draw.index_swap == AmdGpu::IndexSwapMode::Swap16 && !draw.index_prefix &&
+                draw.index_capacity == draw.count && draw.index_read_count == draw.count
+            ? GpuCommands::HalfwordIndexWordRange(draw.index_address, draw.index_capacity)
+            : ResourceCache::Range{};
+    const auto has_mapped_words = [&](const ResourceCache::Range& range) {
+        return range.size &&
+               ((range.address == draw.index_address &&
+                 range.size == u64(draw.index_read_count) * index_bytes) ||
+                MappedIndexCount(memory, range.address, range.size / 4, 4) == range.size / 4);
+    };
+    const bool mapped_halfword_words = has_mapped_words(halfword_word_range);
+    const bool gpu_custom_restart =
+        custom_restart_candidate && !topology_conversion && has_mapped_words(custom_restart_range);
+    const auto read_indices = [&](std::span<u32> output) {
+        const auto access =
+            draw.index_read_count
+                ? runtime->AcquireCpuAccess(draw.index_address - draw.index_prefix,
+                                            u64(draw.index_read_count) * index_bytes, false)
+                : nullptr;
+        ReadIndexBuffer(memory, draw.index_address, draw.index_capacity, index_bytes,
+                        draw.index_swap, draw.index_prefix, output,
+                        [&](VAddr address, std::span<u8> data) { Read(address, data); });
+    };
+    const u32 swap_unit =
+        GpuCommands::IndexSwapCrossesHalfwords(draw.index_swap) ? 4u : index_bytes;
+    const u64 cpu_restart_read =
+        (u64(draw.count) * index_bytes + draw.index_prefix + swap_unit - 1) & ~u64(swap_unit - 1);
+    const bool cpu_restart_candidate =
+        (exact_custom_restart16 ||
+         (exact_custom_restart && draw.index_format == DXGI_FORMAT_R32_UINT)) &&
+        preserve_native_restart_shape && !topology_conversion && !gpu_custom_restart &&
+        !(indirect && indirect->gpu) &&
+        u64(draw.index_read_count) * index_bytes >= cpu_restart_read;
+    bool cpu_restart_collision{};
+    if (cpu_restart_candidate) {
+        draw.converted_indices.resize(draw.count);
+        read_indices(draw.converted_indices);
+        // A real R32 all-ones vertex cannot coexist with the fixed D3D12
+        // cut, regardless of BaseVertex. Check the entire swapped stream
+        // before replacing anything, including adjacency-only indices.
+        cpu_restart_collision =
+            draw.index_format == DXGI_FORMAT_R32_UINT &&
+            std::ranges::find(draw.converted_indices, UINT32_MAX) != draw.converted_indices.end();
+        if (cpu_restart_collision && adjacency_strip) {
+            // Put bounded ordinals in the IA buffer and let the vertex
+            // shader fetch the original index. The IA cut is now distinct
+            // from every real vertex, including guest index 0xffffffff.
+            for (u32 i = 0; i < draw.count; ++i) {
+                auto& index = draw.converted_indices[i];
+                index = index == regs.primitive_restart_index ? UINT32_MAX : i;
+            }
+            draw.converted_indices_are_ordinals = true;
+            draw.converted_indices_require_static_restart = true;
+            draw.converted_indices_use_programmable_fetch = true;
+        } else if (cpu_restart_collision) {
+            draw.converted_indices.clear();
+        } else {
+            for (auto& index : draw.converted_indices)
+                if (index == regs.primitive_restart_index)
+                    index = UINT32_MAX;
+            draw.converted_indices_require_static_restart = true;
+        }
+    }
+    const bool cpu_native_restart = cpu_restart_candidate && !draw.converted_indices.empty();
+    if (indexed && adjacency_strip && regs.enable_primitive_restart && !native_strip_restart &&
+        !gpu_custom_restart && !cpu_native_restart) {
+        if (indirect && indirect->gpu)
+            throw GpuDrawFallback{};
+        throw std::runtime_error(
+            "D3D12 custom adjacency-strip restart requires a fully mapped index stream "
+            "and native adjacency assembly");
+    }
+    const bool convert =
+        topology_conversion || (indexed && regs.enable_primitive_restart && !native_strip_restart &&
+                                !gpu_custom_restart && !cpu_native_restart);
+    if (gpu_custom_restart || cpu_native_restart) {
+        draw.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+        if (gpu_custom_restart && !indirect)
+            draw.direct_custom_restart16 = regs.primitive_restart_index;
+    }
     if (indirect && indirect->gpu) {
+        const bool index16 = draw.index_format == DXGI_FORMAT_R16_UINT;
+        // Standard markers use the same width-normalized cut as direct draws.
+        // A custom R16 marker may instead be remapped into the R32 cut value.
+        const bool unsupported_restart =
+            indexed && regs.enable_primitive_restart &&
+            (!native_strip_topology || (!native_strip_restart && !gpu_custom_restart));
+        const u32 position_bytes = index16 ? 2u : 4u;
+        const u32 swap_bytes =
+            draw.index_swap == AmdGpu::IndexSwapMode::Swap16 ? position_bytes : 4u;
+        // A GPU argument can start anywhere in the IA buffer. Upload the
+        // entire logical stream. For per-halfword swapping a covering range
+        // may start/end at a halfword, provided every accessed DWORD is mapped.
+        const bool unsupported_swap = indexed && draw.index_swap != AmdGpu::IndexSwapMode::None &&
+                                      !mapped_halfword_words && !gpu_custom_restart &&
+                                      (draw.index_prefix || draw.index_address % swap_bytes ||
+                                       u64(draw.index_capacity) * position_bytes % swap_bytes ||
+                                       draw.index_read_count != draw.index_capacity);
         if (convert || has_geometry || tessellation || strmout_buffer_mask || face_passes ||
-            depth_gated || point_face || line_expand ||
-            (indexed && draw.index_swap != AmdGpu::IndexSwapMode::None) || primitive_restart ||
-            draw.rectangles || draw.clear_depth || draw.clear_stencil ||
+            depth_gated || point_face || line_expand || unsupported_restart || unsupported_swap ||
+            draw.clear_depth || draw.clear_stencil ||
             std::ranges::any_of(draw.color_clear_buffers, [](const auto& color) {
                 return color.info.fast_clear && color.cmask_base_address;
             }))
             throw GpuDrawFallback{};
         draw.indirect = indirect->gpu;
+        draw.indirect->quad_strip = gpu_quad_strip;
+        draw.indirect->quad_strip_windows = quad_strip_windows;
+        if (gpu_custom_restart)
+            draw.indirect->custom_restart16 = regs.primitive_restart_index;
+        if (quad_strip_windows)
+            draw.topology = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ;
     }
     if (convert && gpu_conversion && !indirect && !primitive_restart && !has_geometry &&
         !tessellation && !face_passes && !depth_gated && !point_face && !point_cpu && !contour &&
-        !wire_expand_conv && !line_expand && !strmout_buffer_mask && !draw.quad_expansion) {
+        !wire_expand_conv && !line_expand && !strmout_buffer_mask &&
+        (!draw.quad_expansion || draw.quad_strip)) {
         u32 mode{}, output{};
         using P = AmdGpu::PrimitiveType;
         switch (regs.primitive_type) {
@@ -2174,8 +2405,8 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             output = (draw.count / 4) * 6;
             break;
         case P::QuadStrip:
-            mode = 4;
-            output = draw.count > 3 ? ((draw.count - 2) / 2) * 6 : 0;
+            mode = draw.quad_expansion ? GpuCommands::Expansion::QuadStripAdjacency : 4;
+            output = draw.count > 3 ? ((draw.count - 2) / 2) * (draw.quad_expansion ? 4 : 6) : 0;
             break;
         case P::TriangleStrip:
             mode = 5;
@@ -2212,7 +2443,9 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
         default:
             break;
         }
-        if (mode && draw.count <= 4 * 1024 * 1024 && output <= 4 * 1024 * 1024 &&
+        const bool quad_adjacency = mode == GpuCommands::Expansion::QuadStripAdjacency;
+        if (mode && (!quad_adjacency || fully_mapped_quad_stream(draw.count)) &&
+            draw.count <= 4 * 1024 * 1024 && output <= 4 * 1024 * 1024 &&
             (!indexed ||
              (draw.index_address % (draw.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4) == 0 &&
               (draw.index_swap == AmdGpu::IndexSwapMode::None ||
@@ -2225,36 +2458,33 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
                 draw.base_vertex = draw.first_vertex;
             draw.count = output;
             draw.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-            draw.topology = mode == 1 || mode == 7 || mode == 8 || mode == 10 || mode == 11
-                                ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
-                                : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-            draw.topology_type = mode == 1 || mode == 7 || mode == 8 || mode == 10 || mode == 11
-                                     ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
-                                     : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            if (!quad_adjacency) {
+                const bool line = mode == 1 || mode == 7 || mode == 8 || mode == 10 || mode == 11;
+                draw.topology =
+                    line ? D3D_PRIMITIVE_TOPOLOGY_LINELIST : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+                draw.topology_type = line ? D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE
+                                          : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            }
         }
     }
-    if (!convert && gpu_conversion && !indirect && indexed &&
-        draw.index_swap != AmdGpu::IndexSwapMode::None && !has_geometry && !tessellation &&
-        !face_passes && !depth_gated && !line_expand && !strmout_buffer_mask &&
-        !primitive_restart && draw.count <= 4 * 1024 * 1024) {
+    if (!convert && !gpu_custom_restart && !cpu_native_restart && gpu_conversion && !indirect &&
+        indexed && draw.index_swap != AmdGpu::IndexSwapMode::None && !has_geometry &&
+        !tessellation && !face_passes && !depth_gated && !line_expand && !strmout_buffer_mask &&
+        draw.count <= 4 * 1024 * 1024) {
         const u32 bytes = draw.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+        const u64 byte_count = u64(draw.count) * bytes;
         const u32 unit = draw.index_swap == AmdGpu::IndexSwapMode::Swap16 ? 2 : 4;
-        if (draw.index_address % bytes == 0 && (u64(draw.count) * bytes) % unit == 0) {
+        if (mapped_halfword_words ||
+            (!draw.index_prefix && draw.index_capacity == draw.count &&
+             draw.index_read_count == draw.count && ((draw.index_address | byte_count) & 3) == 0)) {
+            // Keep the input assembler's original index type and strip cut.
+            draw.native_packed_index_swap = true;
+        } else if (!regs.enable_primitive_restart && draw.index_address % bytes == 0 &&
+                   byte_count % unit == 0) {
             draw.source_index_count = draw.count;
             draw.expansion = GpuCommands::Expansion{9, draw.count, draw.count, false};
         }
     }
-    const u32 element_bytes = draw.index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
-    const auto read_indices = [&](std::span<u32> output) {
-        const auto access =
-            draw.index_read_count
-                ? runtime->AcquireCpuAccess(draw.index_address - draw.index_prefix,
-                                            u64(draw.index_read_count) * element_bytes, false)
-                : nullptr;
-        ReadIndexBuffer(memory, draw.index_address, draw.index_capacity, element_bytes,
-                        draw.index_swap, draw.index_prefix, output,
-                        [&](VAddr address, std::span<u8> data) { Read(address, data); });
-    };
     if (convert && !draw.expansion) {
         if (draw.count > 4 * 1024 * 1024)
             throw std::runtime_error("Guest index conversion exceeds upload budget");
@@ -2408,6 +2638,7 @@ void Rasterizer::DrawImpl(bool indexed, u32 index_offset, std::optional<Indirect
             ++ordinal;
         }
     }
+    phase("draw_submit");
     const auto submit = [&](CommandRuntime::DrawRequest& pass) {
         if (point_face && !point_cpu && !face_passes) {
             pass.point_fill = true;
@@ -2535,6 +2766,8 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
     const u32 bytes = indexed ? 20 : 16;
     if ((count > 1 && (stride < bytes || stride % 4)) || address > UINT64_MAX - offset)
         throw std::runtime_error("Invalid guest indirect draw range");
+    if (!count)
+        return;
     const u64 last = count ? u64(count - 1) * stride : 0;
     if (count > IndirectBatchPolicy::MaxCommands && last + bytes > 16ULL * 1024 * 1024)
         throw std::runtime_error("D3D12 large indirect draw exceeds the 16 MiB argument budget");
@@ -2573,7 +2806,7 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
             "D3D12 large indirect draw requires a contiguous GPU-addressable argument range");
     if (count_address) {
         u32 actual;
-        Read(count_address, {reinterpret_cast<u8*>(&actual), sizeof(actual)});
+        ReadForCommand(count_address, {reinterpret_cast<u8*>(&actual), sizeof(actual)});
         count = std::min(count, actual);
     }
     if (!count)
@@ -2582,9 +2815,12 @@ void Rasterizer::DrawIndirectImpl(bool indexed, VAddr address, u32 offset, u32 s
     const u64 actual_last = u64(count - 1) * stride;
     if (first > UINT64_MAX - actual_last || first + actual_last > UINT64_MAX - (bytes - 1))
         throw std::runtime_error("Guest indirect draw address overflow");
+    // Acquire each record rather than the intervening bytes, as a padded
+    // indirect stream can have a large stride or holes in its mapping.
     std::vector<std::array<u32, 5>> arguments(count);
     for (u32 draw = 0; draw < count; ++draw)
-        Read(first + u64(draw) * stride, {reinterpret_cast<u8*>(arguments[draw].data()), bytes});
+        ReadForCommand(first + u64(draw) * stride,
+                       {reinterpret_cast<u8*>(arguments[draw].data()), bytes});
     for (const auto& args : arguments) {
         DrawImpl(indexed, 0,
                  IndirectDraw{args[0], args[1], args[2], indexed ? args[4] : args[3],
@@ -2604,6 +2840,8 @@ void Rasterizer::FillBufferImpl(VAddr address, u32 size, u32 value, bool use_gds
         throw std::runtime_error("Invalid guest fill range");
     if (use_gds && !GuestTransfer::IsValidGdsRange(address, size))
         throw std::runtime_error("Guest GDS fill range overflow");
+    if (!use_gds && runtime->TryFillResidentBuffer(address, size, value))
+        return;
     std::span<u8> gds;
     if (use_gds)
         gds = runtime->Gds();
@@ -2625,6 +2863,8 @@ void Rasterizer::CopyBufferImpl(VAddr dst, VAddr src, u32 size, bool dst_gds, bo
         (!dst_gds && dst > UINT64_MAX - size) || (src_gds && (src > 65536 || size > 65536 - src)) ||
         (dst_gds && (dst > 65536 || size > 65536 - dst)))
         throw std::runtime_error("Guest copy range exceeds backing budget");
+    if (!src_gds && !dst_gds && runtime->TryCopyResidentBuffer(dst, src, size))
+        return;
     std::span<u8> gds;
     if (src_gds || dst_gds)
         gds = runtime->Gds();
@@ -2689,6 +2929,31 @@ void Rasterizer::Finish() {
         Core::MemoryManager::GuestCopyScope scope{&memory};
         ProfileSample(profile, "finish", 64, [&] { static_cast<void>(runtime->Flush(false)); });
     });
+}
+void Rasterizer::PreparePredicateRead(VAddr address, u64 size) {
+    if (!size)
+        return;
+    if (!address || address > UINT64_MAX - size)
+        throw std::runtime_error("Invalid D3D12 predicate read range");
+    // Liverpool evaluates these bytes on the CPU. Complete only work affecting
+    // this predicate and publish the authoritative buffer/image bytes first.
+    static_cast<void>(AcquireCpuAccess(address, size, false));
+}
+bool Rasterizer::TryCpWriteBacking(VAddr address, const void* data, u64 size) {
+    if (!size)
+        return true;
+    if (!address || !data || address > UINT64_MAX - size)
+        throw std::runtime_error("Invalid D3D12 command processor write range");
+    Core::MemoryManager::GuestCopyScope scope{&memory};
+    if (!memory.IsValidMapping(address, size))
+        return false;
+    const auto access = AcquireCpuAccess(address, size, true);
+    // Synchronize before replacing the bytes, including dirty aliases in other
+    // contexts. Direct backing writes do not necessarily hit a guest page fault.
+    if (!memory.TryWriteBacking(reinterpret_cast<void*>(address), data, size))
+        return false;
+    ++write_generation;
+    return true;
 }
 void Rasterizer::CpSync() { Finish(); }
 void Rasterizer::RegisterMemory(VAddr address, u64 size) {

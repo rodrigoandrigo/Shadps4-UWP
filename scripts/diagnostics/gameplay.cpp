@@ -91,6 +91,8 @@ int wmain(int argc, wchar_t** argv) {
     if (argc != 4) return 2;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        const auto profile = std::getenv("GAME_PROFILE");
+        std::printf("GAME_PROFILE_ENV=%s\n", profile ? profile : "<unset>");
         const auto module = LoadLibraryW(L"shadPS4.dll");
         if (!module) { std::printf("LOAD_FAILED=%lu\n", GetLastError()); return 3; }
         auto initialize = Resolve<decltype(&shadps4_initialize_offscreen)>(module, "shadps4_initialize_offscreen");

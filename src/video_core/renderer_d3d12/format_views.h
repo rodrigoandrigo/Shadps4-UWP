@@ -138,6 +138,23 @@ struct DepthStencilPlaneViews {
     }
 }
 
+// Bytes per physical 4x4 block, accepting both resource and view formats.
+[[nodiscard]] constexpr unsigned BcBlockBytes(DXGI_FORMAT format) noexcept {
+    switch (TypelessFormat(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC4_TYPELESS:
+        return 8;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC7_TYPELESS:
+        return 16;
+    default:
+        return 0;
+    }
+}
+
 [[nodiscard]] constexpr bool CompatibleTypelessView(DXGI_FORMAT resource,
                                                     DXGI_FORMAT view) noexcept {
     if (resource == DXGI_FORMAT_UNKNOWN || view == DXGI_FORMAT_UNKNOWN)

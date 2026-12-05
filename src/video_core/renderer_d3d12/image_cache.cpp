@@ -1,12 +1,25 @@
 #include "core/uwp/memory_pressure.h"
 #include "video_core/renderer_d3d12/image_cache.h"
 
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <fmt/format.h>
+#include <winrt/base.h>
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_d3d12/depth_image_format.h"
 #include "video_core/renderer_d3d12/expanded_srgb_image_format.h"
 #include "video_core/renderer_d3d12/expanded_srgb_image_policy.h"
 #include "video_core/renderer_d3d12/format_views.h"
 #include "video_core/renderer_d3d12/image_copy_format_policy.h"
+#include "video_core/renderer_d3d12/linear_bc_layout.h"
 #include "video_core/renderer_d3d12/logic_op_format.h"
 #include "video_core/renderer_d3d12/packed_image_capabilities.h"
 #include "video_core/renderer_d3d12/packed_image_format.h"
@@ -14,21 +27,50 @@
 #include "video_core/renderer_d3d12/resolve_region_policy.h"
 #include "video_core/renderer_d3d12/rgb96_image_format.h"
 #include "video_core/renderer_d3d12/shader_cache.h"
+#include "video_core/renderer_d3d12/storage_image_policy.h"
 #include "video_core/texture_cache/cpu_tiling.h"
-#include <algorithm>
-#include <array>
-#include <bit>
-#include <cmath>
-#include <cstdint>
-#include <cstring>
-#include <optional>
-#include <stdexcept>
-#include <fmt/format.h>
-#include <limits>
-#include <winrt/base.h>
 
 namespace D3D12 {
 namespace {
+
+bool IsColorMicrotileLayout(const VideoCore::ImageInfo& info) {
+    using T = AmdGpu::TileMode;
+    if (!info.props.is_tiled || info.props.is_depth ||
+        info.array_mode != AmdGpu::ArrayMode::Array1DTiledThin1)
+        return false;
+    if (info.tile_mode == T::Thin1DThin)
+        return true;
+    // Display ordering is defined by the tiler only for these element widths.
+    // Do not infer support for compressed display tiles or the RGB96 carrier.
+    return info.tile_mode == T::Display1DThin && !info.props.is_block &&
+           !(info.guest_address & 255u) &&
+           (info.num_bits == 8 || info.num_bits == 16 || info.num_bits == 32 ||
+            info.num_bits == 64 || info.num_bits == 128);
+}
+
+bool SupportsColorResolveRegion(ID3D12Device* device) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 options{};
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS2, &options,
+                                                 sizeof(options))) &&
+           options.ProgrammableSamplePositionsTier >= D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1;
+}
+
+bool CanResolveColorNatively(ID3D12Device* device, DXGI_FORMAT format,
+                             D3D12_FORMAT_SUPPORT1 support, bool partial, bool fmask) {
+    // The shader preserves sample zero for integer data and applies the
+    // guest sample-to-fragment map when FMASK is present.
+    return !fmask && !IsIntegerResolveFormat(format) &&
+           (support & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE) &&
+           (!partial || SupportsColorResolveRegion(device));
+}
+
+bool CanResolveColorWithShader(D3D12_FORMAT_SUPPORT1 support, D3D12_RESOURCE_FLAGS source_flags) {
+    constexpr auto required = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
+                              D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                              D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+    return (support & required) == required &&
+           !(source_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+}
 
 bool CompatibleImageViews(DXGI_FORMAT resource, DXGI_FORMAT first, DXGI_FORMAT second) {
     return CompatibleTypelessView(resource, first) && CompatibleTypelessView(resource, second);
@@ -88,11 +130,17 @@ bool MatchesColorMsaaDepthLayout(const VideoCore::ImageInfo& color,
         color.size != depth.size || color.size.depth != 1 || color.pitch != depth.pitch ||
         color.resources.layers != depth.resources.layers || color.guest_size != depth.guest_size)
         return false;
-    const bool matching_channels =
-        (depth.num_samples == 2 && color.pixel_format == vk::Format::eR16G16Unorm) ||
-        (depth.num_samples == 4 && color.pixel_format == vk::Format::eR16G16B16A16Unorm);
-    if (!matching_channels || color.num_bits != 16 * depth.num_samples)
+    if (depth.num_samples != 2 && depth.num_samples != 4 && depth.num_samples != 8)
         return false;
+    if (color.num_bits != 16 * depth.num_samples)
+        return false;
+    try {
+        if (GetD16AliasEncoding(ConvertImageFormat(color.pixel_format), depth.num_samples) ==
+            D16AliasEncoding::Unsupported)
+            return false;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
     const auto plain = [](const VideoCore::ImageInfo& info) {
         return info.type == AmdGpu::ImageType::Color2D && info.props.is_tiled &&
                !info.props.is_pow2 && !info.props.is_block && !info.props.is_volume &&
@@ -105,8 +153,9 @@ bool MatchesColorMsaaDepthLayout(const VideoCore::ImageInfo& color,
     if (!plain(color) || !plain(depth) || color.tile_mode != AmdGpu::TileMode::Thin1DThin ||
         depth.tile_mode != AmdGpu::TileMode::Depth1DThin)
         return false;
-    // Same thin Morton index and stride: consecutive color channels are
-    // consecutive depth samples. Linear and macro layouts are not equivalent.
+    // Both modes use the same thin Morton index and texel stride. In each texel,
+    // depth samples occupy consecutive 16-bit words, low word first for packed UINT.
+    // Linear and macro layouts are not equivalent.
     const auto& a = color.mips_layout[0];
     const auto& b = depth.mips_layout[0];
     return !a.offset && !b.offset && a.pitch == b.pitch && a.height == b.height &&
@@ -185,8 +234,8 @@ bool MatchesColorStoragePrefix(const VideoCore::ImageInfo& a, const VideoCore::I
 bool MatchesVolumeAliasPrefix(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
     if (a.props.is_volume == b.props.is_volume || !a.guest_address || !b.guest_address ||
         !a.guest_size || a.guest_size > b.guest_size || !MatchesColorEncoding(a, b) ||
-        a.size.width != b.size.width || a.size.height != b.size.height || a.pitch != b.pitch ||
-        a.tile_mode != b.tile_mode)
+        a.props.is_block != b.props.is_block || a.size.width != b.size.width ||
+        a.size.height != b.size.height || a.pitch != b.pitch || a.tile_mode != b.tile_mode)
         return false;
     const auto& volume = a.props.is_volume ? a : b;
     const auto& array = a.props.is_volume ? b : a;
@@ -199,96 +248,98 @@ bool MatchesVolumeAliasPrefix(const VideoCore::ImageInfo& a, const VideoCore::Im
     const auto plain = [](const VideoCore::ImageInfo& info) {
         const bool linear =
             !info.props.is_tiled && info.array_mode == AmdGpu::ArrayMode::ArrayLinearAligned;
-        const bool thin = info.props.is_tiled && info.tile_mode == AmdGpu::TileMode::Thin1DThin &&
-                          info.array_mode == AmdGpu::ArrayMode::Array1DTiledThin1;
+        const bool thin = IsColorMicrotileLayout(info);
         return (linear || thin) && !info.props.is_depth && !info.props.has_stencil &&
-               !info.props.is_block && !info.props.is_pow2 && !info.alt_tile &&
-               !info.bank_swizzle && !info.micro_tiled_mips && info.num_samples == 1 &&
-               !info.stencil_addr && !info.stencil_size && !info.meta_info.cmask_addr &&
-               !info.meta_info.fmask_addr && !info.meta_info.htile_addr;
+               !info.props.is_pow2 && !info.alt_tile && !info.bank_swizzle &&
+               !info.micro_tiled_mips && info.num_samples == 1 && !info.stencil_addr &&
+               !info.stencil_size && !info.meta_info.cmask_addr && !info.meta_info.fmask_addr &&
+               !info.meta_info.htile_addr;
     };
     if (!plain(a) || !plain(b) || a.props.is_tiled != b.props.is_tiled)
         return false;
-    u32 bits{};
-    switch (a.pixel_format) {
-    // These formats preserve all guest channels across the native copy.
-    // Transformed formats require the same representation on both sides.
-    case vk::Format::eR8Unorm:
-    case vk::Format::eR8Snorm:
-    case vk::Format::eR8Uint:
-    case vk::Format::eR8Sint:
-    case vk::Format::eR8Srgb:
-        bits = 8;
-        break;
-    case vk::Format::eR8G8Unorm:
-    case vk::Format::eR8G8Snorm:
-    case vk::Format::eR8G8Uint:
-    case vk::Format::eR8G8Sint:
-    case vk::Format::eR8G8Srgb:
-    case vk::Format::eR5G6B5UnormPack16:
-    case vk::Format::eA1R5G5B5UnormPack16:
-    case vk::Format::eR5G5B5A1UnormPack16:
-    case vk::Format::eB4G4R4A4UnormPack16:
-    case vk::Format::eR16Unorm:
-    case vk::Format::eR16Snorm:
-    case vk::Format::eR16Uint:
-    case vk::Format::eR16Sint:
-    case vk::Format::eR16Sfloat:
-        bits = 16;
-        break;
-    case vk::Format::eR8G8B8A8Unorm:
-    case vk::Format::eR8G8B8A8Snorm:
-    case vk::Format::eR8G8B8A8Uint:
-    case vk::Format::eR8G8B8A8Sint:
-    case vk::Format::eR8G8B8A8Srgb:
-    case vk::Format::eB8G8R8A8Unorm:
-    case vk::Format::eB8G8R8A8Srgb:
-    case vk::Format::eA2B10G10R10UnormPack32:
-    case vk::Format::eA2B10G10R10UintPack32:
-    case vk::Format::eA2B10G10R10SintPack32:
-    case vk::Format::eA2B10G10R10SnormPack32:
-    case vk::Format::eR16G16Unorm:
-    case vk::Format::eR16G16Snorm:
-    case vk::Format::eR16G16Uint:
-    case vk::Format::eR16G16Sint:
-    case vk::Format::eR16G16Sfloat:
-    case vk::Format::eB10G11R11UfloatPack32:
-    case vk::Format::eE5B9G9R9UfloatPack32:
-    case vk::Format::eR32Sfloat:
-    case vk::Format::eR32Uint:
-    case vk::Format::eR32Sint:
-        bits = 32;
-        break;
-    case vk::Format::eR16G16B16A16Unorm:
-    case vk::Format::eR16G16B16A16Snorm:
-    case vk::Format::eR16G16B16A16Uint:
-    case vk::Format::eR16G16B16A16Sint:
-    case vk::Format::eR16G16B16A16Sfloat:
-    case vk::Format::eR32G32Sfloat:
-    case vk::Format::eR32G32Uint:
-    case vk::Format::eR32G32Sint:
-        bits = 64;
-        break;
-    case vk::Format::eR32G32B32Sfloat:
-    case vk::Format::eR32G32B32Uint:
-    case vk::Format::eR32G32B32Sint:
-        bits = 96;
-        break;
-    case vk::Format::eR32G32B32A32Sfloat:
-    case vk::Format::eR32G32B32A32Uint:
-    case vk::Format::eR32G32B32A32Sint:
-        bits = 128;
-        break;
-    default:
-        return false;
+    const bool block = a.props.is_block;
+    u32 bits = block ? BcBlockBytes(ConvertImageFormat(a.pixel_format)) * 8 : 0;
+    if (!block) {
+        switch (a.pixel_format) {
+        // These formats preserve all guest channels across the native copy.
+        // Transformed formats require the same representation on both sides.
+        case vk::Format::eR8Unorm:
+        case vk::Format::eR8Snorm:
+        case vk::Format::eR8Uint:
+        case vk::Format::eR8Sint:
+        case vk::Format::eR8Srgb:
+            bits = 8;
+            break;
+        case vk::Format::eR8G8Unorm:
+        case vk::Format::eR8G8Snorm:
+        case vk::Format::eR8G8Uint:
+        case vk::Format::eR8G8Sint:
+        case vk::Format::eR8G8Srgb:
+        case vk::Format::eR5G6B5UnormPack16:
+        case vk::Format::eA1R5G5B5UnormPack16:
+        case vk::Format::eR5G5B5A1UnormPack16:
+        case vk::Format::eB4G4R4A4UnormPack16:
+        case vk::Format::eR16Unorm:
+        case vk::Format::eR16Snorm:
+        case vk::Format::eR16Uint:
+        case vk::Format::eR16Sint:
+        case vk::Format::eR16Sfloat:
+            bits = 16;
+            break;
+        case vk::Format::eR8G8B8A8Unorm:
+        case vk::Format::eR8G8B8A8Snorm:
+        case vk::Format::eR8G8B8A8Uint:
+        case vk::Format::eR8G8B8A8Sint:
+        case vk::Format::eR8G8B8A8Srgb:
+        case vk::Format::eB8G8R8A8Unorm:
+        case vk::Format::eB8G8R8A8Srgb:
+        case vk::Format::eA2B10G10R10UnormPack32:
+        case vk::Format::eA2B10G10R10UintPack32:
+        case vk::Format::eA2B10G10R10SintPack32:
+        case vk::Format::eA2B10G10R10SnormPack32:
+        case vk::Format::eR16G16Unorm:
+        case vk::Format::eR16G16Snorm:
+        case vk::Format::eR16G16Uint:
+        case vk::Format::eR16G16Sint:
+        case vk::Format::eR16G16Sfloat:
+        case vk::Format::eB10G11R11UfloatPack32:
+        case vk::Format::eE5B9G9R9UfloatPack32:
+        case vk::Format::eR32Sfloat:
+        case vk::Format::eR32Uint:
+        case vk::Format::eR32Sint:
+            bits = 32;
+            break;
+        case vk::Format::eR16G16B16A16Unorm:
+        case vk::Format::eR16G16B16A16Snorm:
+        case vk::Format::eR16G16B16A16Uint:
+        case vk::Format::eR16G16B16A16Sint:
+        case vk::Format::eR16G16B16A16Sfloat:
+        case vk::Format::eR32G32Sfloat:
+        case vk::Format::eR32G32Uint:
+        case vk::Format::eR32G32Sint:
+            bits = 64;
+            break;
+        case vk::Format::eR32G32B32Sfloat:
+        case vk::Format::eR32G32B32Uint:
+        case vk::Format::eR32G32B32Sint:
+            bits = 96;
+            break;
+        case vk::Format::eR32G32B32A32Sfloat:
+        case vk::Format::eR32G32B32A32Uint:
+        case vk::Format::eR32G32B32A32Sint:
+            bits = 128;
+            break;
+        default:
+            return false;
+        }
     }
-    if (a.num_bits != bits)
+    if (!bits || a.num_bits != bits)
         return false;
     // A 2D array keeps its layer count across mips; a volume shrinks in Z.
     // Prove the same byte mapping for every resident source mip independently.
     // Unlike a layer/slice count check alone, this also rejects shifted mip
     // starts after an expansion and any hidden gap between mip layouts.
-    const auto validate = [bits](const VideoCore::ImageInfo& info) {
+    const auto validate = [bits, block](const VideoCore::ImageInfo& info) {
         u64 end{};
         for (u32 mip = 0; mip < info.resources.levels; ++mip) {
             const auto& layout = info.mips_layout[mip];
@@ -296,14 +347,27 @@ bool MatchesVolumeAliasPrefix(const VideoCore::ImageInfo& a, const VideoCore::Im
             const u32 height = std::max(info.size.height >> mip, 1u);
             const u32 slices =
                 info.props.is_volume ? std::max(info.size.depth >> mip, 1u) : info.resources.layers;
-            // Thin1DThin has a thickness of one; no bytes are interleaved in Z.
-            const bool matching_rows =
-                info.props.is_tiled
-                    ? layout.height >= height && layout.pitch % 8 == 0 && layout.height % 8 == 0
-                    : layout.height == height;
-            const u64 bytes = u64(layout.pitch) * layout.height * (bits / 8) * slices;
-            if (layout.offset != end || layout.pitch < width || !matching_rows || !bytes ||
-                bytes != layout.size || end + bytes > info.guest_size)
+            u64 bytes{};
+            if (block && !info.props.is_tiled) {
+                const auto bc = DescribeLinearBcMip(info, mip);
+                if (!bc)
+                    return false;
+                bytes = bc->subresource_bytes * info.resources.layers;
+            } else {
+                // Thickness-one microtiles do not interleave Z. Tiles are 8x8
+                // storage units; cached BC dimensions are in logical texels.
+                const u32 units = block ? 4 : 1;
+                const u32 align = 8 * units;
+                const bool matching_rows = info.props.is_tiled ? layout.height >= height &&
+                                                                     layout.pitch % align == 0 &&
+                                                                     layout.height % align == 0
+                                                               : layout.height == height;
+                if (layout.pitch < width || !matching_rows)
+                    return false;
+                bytes = u64(layout.pitch / units) * (layout.height / units) * (bits / 8) * slices;
+            }
+            if (layout.offset != end || !bytes || bytes != layout.size ||
+                end + bytes > info.guest_size)
                 return false;
             end += bytes;
         }
@@ -521,6 +585,38 @@ bool MatchesColorEncoding(const VideoCore::ImageInfo& a, const VideoCore::ImageI
            TypelessFormat(first) == TypelessFormat(second);
 }
 
+bool CanStageColorByteCopy(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b) {
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        return !info.props.is_depth && !info.props.is_volume && !info.props.has_stencil &&
+               info.num_samples == 1 && info.num_bits && !(info.num_bits & 7u) &&
+               info.num_bits <= 128 && !ConvertedColorGuestBytes(info.pixel_format) &&
+               info.pixel_format != vk::Format::eB4G4R4A4UnormPack16;
+    };
+    if (!plain(a) || !plain(b) || a.num_bits != b.num_bits || a.size.depth != 1 ||
+        b.size.depth != 1)
+        return false;
+    const auto from = TypelessFormat(ConvertImageFormat(a.pixel_format));
+    const auto to = TypelessFormat(ConvertImageFormat(b.pixel_format));
+    if (from == DXGI_FORMAT_UNKNOWN || to == DXGI_FORMAT_UNKNOWN || from == to)
+        return false;
+    const u32 from_block_bytes = BcBlockBytes(from);
+    const u32 to_block_bytes = BcBlockBytes(to);
+    const auto units = [](const VideoCore::ImageInfo& info, u32 block_bytes) {
+        if (info.props.is_block != (block_bytes != 0) ||
+            (block_bytes &&
+             (block_bytes * 8 != info.num_bits || ((info.size.width | info.size.height) & 3u))))
+            return std::pair{0u, 0u};
+        const u32 side = block_bytes ? 4 : 1;
+        return std::pair{u32(info.size.width) / side, u32(info.size.height) / side};
+    };
+    // The source byte grid must fit in the destination's storage grid at
+    // origin. Each uncompressed texel corresponds to one complete 4x4 BC
+    // block when exactly one side is compressed.
+    const auto [columns, rows] = units(a, from_block_bytes);
+    const auto [target_columns, target_rows] = units(b, to_block_bytes);
+    return columns && rows && columns <= target_columns && rows <= target_rows;
+}
+
 ImageCache::PresentationView ImageCache::FindPresentation(const VideoCore::ImageInfo& info) {
     PresentationView result{};
     if (!info.guest_address || !info.guest_size ||
@@ -648,9 +744,9 @@ ImageCache::PresentationView ImageCache::FindPresentation(const VideoCore::Image
     return result;
 }
 
-bool SupportsPackedFloatStorage(ID3D12Device* device, DXGI_FORMAT format, bool volume,
+bool SupportsPackedColorStorage(ID3D12Device* device, DXGI_FORMAT format, bool volume,
                                 bool requires_load) {
-    if (!device || !IsPackedFloatStorage(format))
+    if (!device || !IsPackedColorStorage(format))
         return false;
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
     const auto dimension =
@@ -835,6 +931,11 @@ void ImageCache::Initialize(D3D12DeviceContext& context, ResourceCache::Read rea
                             ShaderCache* shader_cache, std::shared_ptr<TransferPool> pool,
                             const ResourceCache* aliases) {
     device = &context;
+    D3D12_FEATURE_DATA_D3D12_OPTIONS13 copy_options{};
+    unrestricted_copy_pitch =
+        SUCCEEDED(context.Device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS13,
+                                                        &copy_options, sizeof(copy_options))) &&
+        copy_options.UnrestrictedBufferTextureCopyPitchSupported;
     depth_stencil_support.clear();
     alias_cache = aliases;
     transfer_pool = std::move(pool);
@@ -858,6 +959,276 @@ void ImageCache::ConfigureResidency(bool enabled, std::function<void(VAddr, u64)
     persistent = enabled;
     synchronize = std::move(callback);
 }
+std::optional<ImageCache::ColorMipTarget> ImageCache::FindColorMipTarget(
+    const Image& source, const VideoCore::ImageInfo& destination, u32 destination_base_layer,
+    u32 destination_layers, bool allow_single_mip_array) const {
+    const auto& from = source.info;
+    const auto& to = destination;
+    const bool volume = from.props.is_volume;
+    const auto plain = [](const VideoCore::ImageInfo& info) {
+        using A = AmdGpu::ArrayMode;
+        const bool linear = !info.props.is_tiled && info.array_mode == A::ArrayLinearAligned;
+        const bool thin = IsColorMicrotileLayout(info);
+        using Shape = AmdGpu::ImageType;
+        // Array descriptors use their normalized 1D/2D base type in ImageInfo.
+        const bool shape =
+            info.props.is_volume
+                ? info.type == Shape::Color3D && (linear || thin) && info.resources.layers == 1 &&
+                      info.size.depth && info.size.depth <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                : info.size.depth == 1 &&
+                      ((info.type == Shape::Color2D && (linear || thin)) ||
+                       (info.type == Shape::Color1D && linear && info.size.height == 1));
+        return shape && !info.props.is_depth &&
+               (!info.props.is_block ||
+                ((info.type == Shape::Color2D || info.type == Shape::Color3D) && (linear || thin) &&
+                 (info.num_bits == 64 || info.num_bits == 128))) &&
+               !info.props.is_pow2 && !info.props.has_stencil && !info.stencil_addr &&
+               !info.stencil_size && !info.alt_tile && !info.bank_swizzle &&
+               !info.micro_tiled_mips && !info.meta_info.htile_addr && !info.meta_info.cmask_addr &&
+               !info.meta_info.fmask_addr && !ConvertedColorGuestBytes(info.pixel_format) &&
+               info.num_samples == 1 && info.size.width && info.size.height && info.guest_address &&
+               info.guest_size && info.guest_address <= UINT64_MAX - info.guest_size;
+    };
+    const u32 levels = from.resources.levels;
+    const u32 layers = from.resources.layers;
+    // Only read-only array bindings opt in to reuse within a single mip.
+    // Linear and thickness-one microtiles have an address-independent slice
+    // order; other tiled modes are not eligible for interior offsets.
+    const bool single_mip_array = allow_single_mip_array && !volume && levels == 1 &&
+                                  to.resources.levels == 1 && destination_layers > layers;
+    const bool microtile_subrange = single_mip_array && from.props.is_tiled;
+    if (source.logic_op || source.has_stencil || source.base_layer || !plain(from) || !plain(to) ||
+        from.type != to.type || volume != to.props.is_volume || !levels || !layers ||
+        source.native_layers != layers ||
+        (volume && (destination_base_layer || destination_layers != 1)) ||
+        levels > to.resources.levels || (to.resources.levels < 2 && !single_mip_array) ||
+        to.resources.levels > VideoCore::MAX_MIPS || layers > destination_layers ||
+        destination_base_layer >= to.resources.layers ||
+        destination_layers > to.resources.layers - destination_base_layer ||
+        from.pixel_format != to.pixel_format || from.num_bits != to.num_bits ||
+        from.props.is_block != to.props.is_block || !from.num_bits || (from.num_bits & 7u) ||
+        from.num_bits > 128 || from.props.is_tiled != to.props.is_tiled ||
+        from.array_mode != to.array_mode || from.tile_mode != to.tile_mode)
+        return {};
+
+    // A volume mip is one subresource, containing every z slice. For 1D
+    // and 2D arrays the stride instead spans one layer of the mip.
+    const bool linear_bc = from.props.is_block && !from.props.is_tiled;
+    const auto subresource_size = [&](u32 mip) -> u64 {
+        if (linear_bc) {
+            const auto layout = DescribeLinearBcMip(from, mip);
+            return layout ? layout->subresource_bytes : 0;
+        }
+        const auto& layout = from.mips_layout[mip];
+        const u32 depth = volume ? std::max(1u, from.size.depth >> mip) : 1u;
+        // Thickness-one layouts are slice-major within a mip. For BC the
+        // tile is 8x8 blocks, so the stored texel dimensions must be /32 exact.
+        if (from.props.is_block && ((layout.pitch | layout.height) & 31u))
+            return 0;
+        const u32 pitch = from.props.is_block ? u32(layout.pitch) / 4 : layout.pitch;
+        const u32 rows = from.props.is_block ? u32(layout.height) / 4 : layout.height;
+        return u64(pitch) * rows * (from.num_bits / 8) * depth;
+    };
+    u64 previous_end{};
+    for (u32 mip = 0; mip < levels; ++mip) {
+        const auto& layout = from.mips_layout[mip];
+        const u64 stride = subresource_size(mip);
+        if (!stride || layout.offset != previous_end || stride * layers != layout.size ||
+            layout.pitch < std::max(1u, from.size.width >> mip) ||
+            layout.height < std::max(1u, from.size.height >> mip) ||
+            (from.props.is_tiled && ((layout.pitch | layout.height) & 7u)))
+            return {};
+        previous_end += layout.size;
+    }
+    if (previous_end != from.guest_size)
+        return {};
+
+    previous_end = 0;
+    for (u32 mip = 0; mip < to.resources.levels; ++mip) {
+        const auto& layout = to.mips_layout[mip];
+        // Each destination mip has its own byte interval, including any padding.
+        if (!layout.size || layout.offset < previous_end ||
+            u64(layout.offset) + layout.size > to.guest_size)
+            return {};
+        previous_end = u64(layout.offset) + layout.size;
+    }
+
+    const auto& first = from.mips_layout[0];
+    const u64 first_stride = subresource_size(0);
+    if (microtile_subrange) {
+        const auto& owner = to.mips_layout[0];
+        // The ordinary mip comparison also checks padded pitch, height, full
+        // slice sizes and tile identity. Require independently aligned bases
+        // and a complete owner allocation before considering any subrange.
+        if (!IsColorMicrotileLayout(from) || !IsColorMicrotileLayout(to) ||
+            ((from.guest_address | to.guest_address | first_stride) & 255u) || owner.offset ||
+            owner.size != to.guest_size || !alias_cache)
+            return {};
+        try {
+            if (alias_cache->HasRepeatedBacking(from.guest_address, from.guest_size) ||
+                alias_cache->HasRepeatedBacking(to.guest_address, to.guest_size))
+                return {};
+        } catch (const std::runtime_error&) {
+            return {};
+        }
+    }
+    std::optional<ColorMipTarget> result;
+    for (u32 mip = 0; mip <= to.resources.levels - levels; ++mip) {
+        const auto& layout = to.mips_layout[mip];
+        if (std::max(1u, to.size.width >> mip) != from.size.width ||
+            std::max(1u, to.size.height >> mip) != from.size.height ||
+            (volume && std::max(1u, to.size.depth >> mip) != from.size.depth) ||
+            first.pitch != layout.pitch || first.height != layout.height ||
+            first_stride * to.resources.layers != layout.size)
+            continue;
+        const VAddr view_base =
+            to.guest_address + layout.offset + u64(destination_base_layer) * first_stride;
+        const u64 view_bytes = u64(destination_layers) * first_stride;
+        const auto layer_in = [&](VAddr origin, VAddr address) -> std::optional<u32> {
+            if (address < origin || (address - origin) % first_stride ||
+                (address - origin) / first_stride > destination_layers - layers)
+                return {};
+            return u32((address - origin) / first_stride);
+        };
+        auto local_layer = layer_in(view_base, from.guest_address);
+        if (!local_layer && canonicalize) {
+            try {
+                const auto cached = canonicalize(from.guest_address, from.guest_size);
+                const auto view = canonicalize(view_base, view_bytes);
+                if (cached.physical && view.physical)
+                    local_layer = layer_in(view.address, cached.address);
+            } catch (const std::runtime_error&) {
+                // Without a complete identity the normal synchronization path is safer.
+            }
+        }
+        if (!local_layer)
+            continue;
+        const u64 layer = u64(destination_base_layer) + *local_layer;
+        const u64 start = u64(layout.offset) + layer * first_stride;
+        if (start > to.guest_size || from.guest_size > to.guest_size - start)
+            continue;
+        bool exact = true;
+        for (u32 i = 0; i < levels; ++i) {
+            const auto& a = from.mips_layout[i];
+            const auto& b = to.mips_layout[mip + i];
+            const u64 stride = subresource_size(i);
+            if (linear_bc) {
+                const auto src = DescribeLinearBcMip(from, i);
+                const auto dst = DescribeLinearBcMip(to, mip + i);
+                if (!src || !dst || src->pitch_blocks != dst->pitch_blocks ||
+                    src->rows != dst->rows || src->depth_slices != dst->depth_slices ||
+                    src->subresource_bytes != dst->subresource_bytes) {
+                    exact = false;
+                    break;
+                }
+            }
+            if (std::max(1u, from.size.width >> i) != std::max(1u, to.size.width >> (mip + i)) ||
+                std::max(1u, from.size.height >> i) != std::max(1u, to.size.height >> (mip + i)) ||
+                (volume &&
+                 std::max(1u, from.size.depth >> i) != std::max(1u, to.size.depth >> (mip + i))) ||
+                a.pitch != b.pitch || a.height != b.height ||
+                stride * to.resources.layers != b.size ||
+                u64(b.offset) + layer * stride != start + a.offset) {
+                exact = false;
+                break;
+            }
+        }
+        if (!exact)
+            continue;
+        const VAddr target_base = to.guest_address + start;
+        if (target_base != from.guest_address) {
+            // Checking just the first destination mip cannot establish the alias
+            // of a smaller chain. Prove the complete window before sharing
+            // the image or moving ownership.
+            if (!canonicalize)
+                continue;
+            try {
+                const auto cached = canonicalize(from.guest_address, from.guest_size);
+                const auto target = canonicalize(target_base, from.guest_size);
+                if (!cached.physical || !target.physical || cached.address != target.address)
+                    continue;
+            } catch (const std::runtime_error&) {
+                continue;
+            }
+        }
+        if (result)
+            return {}; // Do not choose between ambiguous aliases.
+        result = ColorMipTarget{mip, *local_layer};
+    }
+    return result;
+}
+
+ImageCache::ResidentColorMip ImageCache::FindResidentColorMip(
+    const VideoCore::ImageInfo& requested, DXGI_FORMAT view_format, bool array_view, bool writable,
+    bool require_typed_load, const std::function<bool(const Image&)>& can_bind) {
+    if (!persistent || !can_bind || !requested.guest_address || !requested.guest_size ||
+        requested.props.is_depth || requested.num_samples != 1 ||
+        (requested.props.is_volume && array_view) || (requested.props.is_block && writable) ||
+        !requested.resources.layers || (!array_view && requested.resources.layers != 1))
+        return {};
+    // Represent the complete guest allocation of the smaller texture without allocating a
+    // D3D12 resource. The same layout proof used for migration also applies in reverse.
+    Image shape{};
+    shape.info = requested;
+    shape.native_layers = requested.resources.layers;
+    ResidentColorMip selected;
+    for (auto& [key, image] : images) {
+        if (!(image->written || image->stencil_written) ||
+            !Overlaps(*image, requested.guest_address, requested.guest_size))
+            continue;
+        if (selected.image || !image->written || image->stencil_written || !image->resident ||
+            image->cpu_dirty || image->download_requested || image->invalidate_after_download ||
+            image->logic_op || image->has_stencil)
+            return {};
+        const auto target = FindColorMipTarget(shape, image->info, image->base_layer,
+                                               image->native_layers, array_view && !writable);
+        if (!target)
+            return {};
+        const auto desc = image->Native()->GetDesc();
+        const bool volume = requested.props.is_volume;
+        if (desc.Dimension != (volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                      : D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+            desc.SampleDesc.Count != 1 || desc.MipLevels != image->info.resources.levels ||
+            target->mip >= desc.MipLevels ||
+            requested.resources.levels > desc.MipLevels - target->mip ||
+            (volume
+                 ? (target->layer || desc.DepthOrArraySize != image->info.size.depth ||
+                    std::max(1u, u32(desc.DepthOrArraySize) >> target->mip) != requested.size.depth)
+                 : (desc.DepthOrArraySize != image->native_layers ||
+                    (!array_view && (desc.DepthOrArraySize != 1 || target->layer)) ||
+                    target->layer >= desc.DepthOrArraySize ||
+                    requested.resources.layers > desc.DepthOrArraySize - target->layer)) ||
+            desc.Width != image->info.size.width || desc.Height != image->info.size.height ||
+            (writable ? !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                      : bool(desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) ||
+            !CompatibleTypelessView(desc.Format, view_format))
+            return {};
+        if (!target->mip && !target->layer && desc.MipLevels == requested.resources.levels &&
+            (volume ? desc.DepthOrArraySize == requested.size.depth
+                    : desc.DepthOrArraySize == requested.resources.layers))
+            return {}; // A normal whole-image view is not a mip alias.
+        selected = {image.get(), target->mip, target->layer};
+    }
+    if (!selected.image || !can_bind(*selected.image))
+        return {};
+    if (writable) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{view_format};
+        if (FAILED(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                                         sizeof(support))))
+            return {};
+        const StorageImagePolicy::TypedUavSupport typed_support{
+            (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0,
+            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0,
+            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0,
+        };
+        if (!StorageImagePolicy::SupportsTypedUav(typed_support, require_typed_load, true))
+            return {};
+    }
+    selected.image->batch = batch;
+    selected.image->age = ++age;
+    return selected;
+}
+
 bool ImageCache::Overlaps(const Image& image, VAddr address, u64 size) const {
     const auto overlap = [&](VAddr base, u64 bytes) {
         if (!base || !bytes || !address || !size)
@@ -906,12 +1277,371 @@ bool ImageCache::HasPendingWrites(VAddr address, u64 size) const {
     });
 }
 
+ImageCache::Image* ImageCache::FindDmaImage(VAddr address, u64 size, bool allow_micro,
+                                            bool clean_target) {
+    if (!persistent || !size || !address)
+        return nullptr;
+    Image* selected{};
+    for (auto& [key, entry] : images) {
+        auto& image = *entry;
+        const auto& info = image.info;
+        if (!Overlaps(image, address, size))
+            continue;
+        const bool dirty = image.written || image.stencil_written;
+        if (!clean_target && !dirty)
+            continue;
+        if (clean_target && dirty)
+            return nullptr;
+        // Stale or partial clean entries cannot win the overwrite. They
+        // will be invalidated if an exact resident destination is chosen.
+        if (clean_target && (!image.resident || image.cpu_dirty || info.guest_address != address ||
+                             info.guest_size != size))
+            continue;
+        const bool block = info.props.is_block;
+        const bool linear = !info.props.is_tiled &&
+                            info.tile_mode == AmdGpu::TileMode::DisplayLinearAligned &&
+                            info.array_mode == AmdGpu::ArrayMode::ArrayLinearAligned;
+        const bool micro = IsColorMicrotileLayout(info);
+        const u32 mips = info.resources.levels;
+        const u32 layers = info.resources.layers;
+        const bool volume = info.props.is_volume;
+        using Type = AmdGpu::ImageType;
+        const bool one_dimensional = info.type == Type::Color1D || info.type == Type::Color1DArray;
+        // The native cache represents 1D as height-one 2D resources and cubes
+        // as 2D arrays. The guest faces belong to the same mip-major layout.
+        const bool supported_shape =
+            volume
+                ? info.type == Type::Color3D && (linear || micro) && layers == 1 &&
+                      info.size.depth && info.size.depth <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION
+                : info.size.depth == 1 &&
+                      ((one_dimensional && linear && !block && info.size.height == 1) ||
+                       info.type == Type::Color2D || info.type == Type::Color2DArray ||
+                       (info.type == Type::Cube && layers % 6 == 0 &&
+                        info.size.height == info.size.width));
+        if (selected || (!image.written && !clean_target) || image.stencil_written ||
+            !image.resident || image.cpu_dirty || image.download_requested ||
+            image.invalidate_after_download || image.logic_op || image.msaa || image.has_stencil ||
+            image.promoted_depth || image.base_layer || image.native_layers != layers ||
+            info.guest_address != address || info.guest_size != size || info.props.is_depth ||
+            !supported_shape || info.props.has_stencil || info.props.is_pow2 ||
+            !(linear || (allow_micro && micro)) || info.num_samples != 1 || !mips ||
+            mips > VideoCore::MAX_MIPS || !layers ||
+            layers > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION || !info.size.width ||
+            !info.size.height || !info.num_bits || (info.num_bits & 7u) || info.num_bits > 128 ||
+            info.pitch != info.size.width || info.alt_tile || info.bank_swizzle ||
+            info.micro_tiled_mips || info.stencil_addr || info.stencil_size ||
+            info.meta_info.cmask_addr || info.meta_info.fmask_addr || info.meta_info.htile_addr ||
+            ConvertedColorGuestBytes(info.pixel_format) ||
+            info.pixel_format == vk::Format::eB4G4R4A4UnormPack16)
+            return nullptr;
+        const auto format = ConvertImageFormat(info.pixel_format);
+        const auto native = image.Native()->GetDesc();
+        if (format == DXGI_FORMAT_UNKNOWN || (block && BcBlockBytes(format) * 8 != info.num_bits) ||
+            !CompatibleTypelessView(native.Format, format) ||
+            native.Dimension != (volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                        : D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
+            native.Width != info.size.width || native.Height != info.size.height ||
+            native.DepthOrArraySize != (volume ? info.size.depth : layers) ||
+            native.SampleDesc.Count != 1 || native.MipLevels != mips ||
+            image.footprints.size() != mips * layers || image.rows.size() != mips * layers ||
+            image.row_bytes.size() != mips * layers)
+            return nullptr;
+        u64 cursor{};
+        for (u32 mip = 0; mip < mips; ++mip) {
+            const u32 width = std::max(1u, info.size.width >> mip);
+            const u32 height = std::max(1u, info.size.height >> mip);
+            const auto& layout = info.mips_layout[mip];
+            // BC footprints describe texels, but DMA transfers the complete
+            // stored blocks, including the last block of a partial edge.
+            const u32 units_x = block ? (width + 3) / 4 : width;
+            const u32 units_y = block ? (height + 3) / 4 : height;
+            const auto stored_bc = block && linear ? DescribeLinearBcMip(info, mip) : std::nullopt;
+            if (block && linear && !stored_bc)
+                return nullptr;
+            const u32 layout_x = stored_bc ? stored_bc->pitch_blocks
+                                 : block   ? (u32(layout.pitch) + 3) / 4
+                                           : layout.pitch;
+            const u32 layout_y = stored_bc ? stored_bc->rows
+                                 : block   ? (u32(layout.height) + 3) / 4
+                                           : layout.height;
+            const u64 row = u64(units_x) * (info.num_bits / 8);
+            const u32 depth = volume ? std::max(1u, info.size.depth >> mip) : 1u;
+            if (stored_bc && stored_bc->depth_slices != depth)
+                return nullptr;
+            const u64 span = row * units_y * depth * layers;
+            // Microtiles must cover exactly 8x8 storage units (blocks
+            // for BC, texels otherwise), without edge or slice padding.
+            if ((micro && ((units_x | units_y) & 7u)) || layout.offset != cursor ||
+                layout_x != units_x || layout_y != units_y || layout.size != span ||
+                span > size - cursor)
+                return nullptr;
+            cursor += span;
+            for (u32 layer = 0; layer < layers; ++layer) {
+                const u32 index = mip + layer * mips;
+                const auto& placed = image.footprints[index];
+                const auto& footprint = placed.Footprint;
+                if (!CompatibleTypelessView(native.Format, footprint.Format) ||
+                    (block ? (footprint.Width + 3) / 4 != units_x ||
+                                 (footprint.Height + 3) / 4 != units_y
+                           : footprint.Width != width || footprint.Height != height) ||
+                    footprint.Depth != depth || footprint.RowPitch < row ||
+                    image.rows[index] != units_y || image.row_bytes[index] != row)
+                    return nullptr;
+                if (placed.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT ||
+                    footprint.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT)
+                    return nullptr;
+            }
+        }
+        if (cursor != size)
+            return nullptr;
+        selected = &image;
+    }
+    return selected;
+}
+std::vector<TilingEntry> ImageCache::PrepareDmaDetile(const Image& image, ID3D12Resource* source,
+                                                      u64 offset) const {
+    if (!source)
+        return {};
+    const auto desc = source->GetDesc();
+    const auto address = source->GetGPUVirtualAddress();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || offset > desc.Width ||
+        image.info.guest_size > desc.Width - offset || !address || offset > UINT64_MAX - address ||
+        (address + offset) % 16)
+        return {};
+    return PrepareDmaTiling(image, false);
+}
+
+std::vector<TilingEntry> ImageCache::PrepareDmaRetile(const Image& image) const {
+    const auto& info = image.info;
+    if (info.num_bits != 8 && info.num_bits != 16 && info.num_bits != 32 && info.num_bits != 64 &&
+        info.num_bits != 128)
+        return {};
+    auto entries = PrepareDmaTiling(image, true);
+    if (info.num_bits >= 32)
+        return entries;
+    // Packed stores use either the Thin Morton or Display lane permutation.
+    // Both need identical native texels and complete microtiles in every mip.
+    if (info.num_samples != 1 || info.props.is_block || image.logic_op ||
+        GpuColorTransferPacking(info) != ColorTransferPacking::None ||
+        info.pixel_format == vk::Format::eB4G4R4A4UnormPack16 ||
+        std::ranges::any_of(entries, [](const TilingEntry& entry) {
+            return entry.width != entry.pitch || entry.visible_height != entry.height ||
+                   ((entry.pitch | entry.height) & 7u) || entry.tiled_offset % 4;
+        }))
+        return {};
+    return entries;
+}
+
+std::vector<TilingEntry> ImageCache::PrepareDmaTiling(const Image& image, bool retile) const {
+    constexpr u64 max_native_bytes = 16 * 1024 * 1024;
+    constexpr size_t max_subresources = 256;
+    if (!tilizer || !IsColorMicrotileLayout(image.info) || image.staging_bytes > max_native_bytes ||
+        image.footprints.size() > max_subresources)
+        return {};
+    auto entries = TilingRuntime::Entries(image.info, image.footprints);
+    if (image.info.props.is_volume) {
+        // The detile/retile shader advances guest slice and native Z together.
+        // Prove every mip is a whole volume with no hidden layers or padding.
+        const auto& info = image.info;
+        if (entries.size() != info.resources.levels || info.resources.layers != 1 ||
+            info.num_samples != 1)
+            return {};
+        for (u32 mip = 0; mip < entries.size(); ++mip) {
+            const auto& entry = entries[mip];
+            const auto& layout = info.mips_layout[mip];
+            const u32 depth = std::max(1u, info.size.depth >> mip);
+            const u64 span = u64(entry.pitch) * entry.height * depth * (info.num_bits / 8);
+            if (entry.mip != mip || entry.slice || entry.sample || entry.depth != depth ||
+                entry.width != entry.pitch || entry.visible_height != entry.height ||
+                ((entry.pitch | entry.height) & 7u) || entry.tiled_offset != layout.offset ||
+                span != layout.size)
+                return {};
+        }
+    }
+    if (!tilizer->CanRecord(image.info, entries, retile) ||
+        std::ranges::any_of(entries, [](const TilingEntry& entry) {
+            return u64(entry.linear_offset) + u64(entry.depth_pitch) * entry.depth >
+                   max_native_bytes;
+        }))
+        return {};
+    return entries;
+}
+
+void ImageCache::RecordDmaDetile(Image& image, std::span<const TilingEntry> entries,
+                                 D3D12_GPU_VIRTUAL_ADDRESS source,
+                                 ID3D12GraphicsCommandList* commands) {
+    const auto old_state = image.state;
+    Barrier(image, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    tilizer->DetileResident(commands, image.info, entries, source, image.Native(),
+                            image.footprints);
+    Barrier(image, commands, old_state);
+}
+
+void ImageCache::RecordDmaRetile(Image& image, std::span<const TilingEntry> entries,
+                                 ID3D12Resource* destination, u64 offset,
+                                 ID3D12GraphicsCommandList* commands) {
+    const auto old_state = image.state;
+    Barrier(image, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    tilizer->TileResident(commands, image.info, entries, image.Native(), image.footprints,
+                          destination, offset);
+    Barrier(image, commands, old_state);
+}
+namespace {
+u64 DmaGuestSubresourceOffset(const ImageCache::Image& image, u32 subresource) {
+    const u32 mips = image.info.resources.levels;
+    const u32 mip = subresource % mips;
+    const u32 layer = subresource / mips;
+    const u64 total_rows =
+        u64(image.rows[subresource]) * image.footprints[subresource].Footprint.Depth;
+    return image.info.mips_layout[mip].offset + image.row_bytes[subresource] * total_rows * layer;
+}
+
+std::optional<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> DmaDirectFootprint(const ImageCache::Image& image,
+                                                                     u32 subresource,
+                                                                     u64 buffer_offset,
+                                                                     bool unrestricted) {
+    auto placed = image.footprints[subresource];
+    const u64 row = image.row_bytes[subresource];
+    const u64 guest_offset = DmaGuestSubresourceOffset(image, subresource);
+    if (!row || row > UINT32_MAX || buffer_offset > UINT64_MAX - guest_offset)
+        return {};
+    placed.Offset = buffer_offset + guest_offset;
+    if (unrestricted) {
+        // Whole texels for ordinary formats; whole blocks for BC. The image
+        // selection has verified that these guest units match the native format.
+        const u32 unit = image.info.num_bits / 8;
+        if (!unit || placed.Offset % unit || row % unit)
+            return {};
+        placed.Footprint.RowPitch = static_cast<u32>(row);
+    } else if (placed.Footprint.RowPitch != row || row % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT ||
+               placed.Offset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) {
+        return {};
+    }
+    return placed;
+}
+} // namespace
+std::optional<u64> ImageCache::DmaImageScratchSize(const Image& image, u64 buffer_offset) const {
+    constexpr u64 max_bytes = 8 * 1024 * 1024;
+    constexpr u32 max_buffer_copies = 2048;
+    u64 end{}, allocation{};
+    u64 copies{};
+    bool all_direct = true;
+    for (u32 i = 0; i < image.footprints.size(); ++i) {
+        const auto& placed = image.footprints[i];
+        const u64 pitch = placed.Footprint.RowPitch;
+        const u64 row = image.row_bytes[i];
+        const u64 total_rows = u64(image.rows[i]) * placed.Footprint.Depth;
+        // D3D12 packs the Z slices of a volume mip in one footprint with a
+        // slice pitch of RowPitch * NumRows. Arrays instead have one per layer.
+        // The D3D12 footprints are ordered by native subresource index.
+        // Verify the live bytes are disjoint; trailing row padding can be shared.
+        if (!total_rows || placed.Offset < end || placed.Offset > image.staging_bytes ||
+            (total_rows - 1) * pitch + row > image.staging_bytes - placed.Offset)
+            return {};
+        end = placed.Offset + (total_rows - 1) * pitch + row;
+        allocation = std::max(allocation, placed.Offset + total_rows * pitch);
+        all_direct &=
+            DmaDirectFootprint(image, i, buffer_offset, unrestricted_copy_pitch).has_value();
+        copies += pitch == row ? 1 : total_rows;
+    }
+    if (!allocation)
+        return {};
+    if (all_direct)
+        return 0;
+    if (allocation > max_bytes || copies > max_buffer_copies)
+        return {};
+    return allocation;
+}
+void ImageCache::RecordDmaImageCopy(Image* source, Image* destination, ID3D12Resource* buffer,
+                                    u64 offset, ID3D12GraphicsCommandList* commands,
+                                    ID3D12Resource* scratch) {
+    const auto texture = [](Image& image, u32 subresource) {
+        D3D12_TEXTURE_COPY_LOCATION location{};
+        location.pResource = image.Native();
+        location.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        location.SubresourceIndex = subresource;
+        return location;
+    };
+    const auto footprint = [&](Image& image, u32 subresource) {
+        D3D12_TEXTURE_COPY_LOCATION location{};
+        location.pResource = scratch ? scratch : buffer;
+        location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        location.PlacedFootprint =
+            scratch
+                ? image.footprints[subresource]
+                : DmaDirectFootprint(image, subresource, offset, unrestricted_copy_pitch).value();
+        return location;
+    };
+    const auto repack = [&](const Image& image, bool to_scratch) {
+        const auto copy = [&](u64 native, u64 guest, u64 bytes) {
+            if (to_scratch)
+                commands->CopyBufferRegion(scratch, native, buffer, guest, bytes);
+            else
+                commands->CopyBufferRegion(buffer, guest, scratch, native, bytes);
+        };
+        const u32 mips = image.info.resources.levels;
+        for (u32 mip = 0; mip < mips; ++mip) {
+            for (u32 layer = 0; layer < image.native_layers; ++layer) {
+                // Guest packs all layers of a mip together; D3D12 numbers all
+                // mips of a layer together. Do not rely on identical traversal.
+                const u32 subresource = mip + layer * mips;
+                const auto& placed = image.footprints[subresource];
+                const u64 pitch = placed.Footprint.RowPitch;
+                const u64 row = image.row_bytes[subresource];
+                const u64 total_rows = u64(image.rows[subresource]) * placed.Footprint.Depth;
+                const u64 guest = offset + DmaGuestSubresourceOffset(image, subresource);
+                if (row == pitch) {
+                    copy(placed.Offset, guest, row * total_rows);
+                } else {
+                    for (u64 y = 0; y < total_rows; ++y)
+                        copy(placed.Offset + y * pitch, guest + y * row, row);
+                }
+            }
+        }
+    };
+    const auto scratch_written = [&] {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        commands->ResourceBarrier(1, &barrier);
+    };
+    const auto old_source = source ? source->state : D3D12_RESOURCE_STATE_COMMON;
+    const auto old_destination = destination ? destination->state : D3D12_RESOURCE_STATE_COMMON;
+    if (scratch && !source) {
+        repack(*destination, true);
+        scratch_written();
+    }
+    if (source)
+        Barrier(*source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (destination)
+        Barrier(*destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto& image = source ? *source : *destination;
+    const u32 count = u32(image.footprints.size());
+    for (u32 index = 0; index < count; ++index) {
+        const auto from = source ? texture(*source, index) : footprint(*destination, index);
+        const auto to = destination ? texture(*destination, index) : footprint(*source, index);
+        commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    }
+    if (scratch && !destination) {
+        scratch_written();
+        repack(*source, false);
+    }
+    if (source)
+        Barrier(*source, commands, old_source);
+    if (destination)
+        Barrier(*destination, commands, old_destination);
+}
 ImageCache::Image* ImageCache::FindResolveSource(const VideoCore::ImageInfo& requested,
                                                  u32 first_layer, u32 layers,
-                                                 u32 destination_levels) {
+                                                 bool partial_destination, bool uses_fmask) {
     if (!persistent || !requested.guest_address || !requested.guest_size || !layers ||
         !requested.resources.levels || requested.resources.levels > 16 ||
-        requested.props.is_depth || requested.props.is_volume || requested.props.is_block)
+        requested.props.is_depth || requested.props.is_volume ||
+        (requested.props.is_block &&
+         (requested.num_samples != 1 || uses_fmask ||
+          (partial_destination && ((requested.size.width | requested.size.height) & 3u)))))
         return nullptr;
     Image* selected{};
     for (auto& [key, image] : images) {
@@ -921,8 +1651,8 @@ ImageCache::Image* ImageCache::FindResolveSource(const VideoCore::ImageInfo& req
         const auto& cached = image->info;
         if (selected || !image->written || image->stencil_written || !image->resident ||
             image->cpu_dirty || image->download_requested || image->invalidate_after_download ||
-            (image->logic_op || image->packed_a2_snorm_output) || cached.props.is_depth ||
-            cached.props.is_volume || cached.props.is_block ||
+            image->logic_op || image->packed_a2_snorm_output || cached.props.is_depth ||
+            cached.props.is_volume || cached.props.is_block != requested.props.is_block ||
             cached.props.is_pow2 != requested.props.is_pow2 ||
             cached.props.is_tiled != requested.props.is_tiled ||
             cached.pixel_format != requested.pixel_format || cached.type != requested.type ||
@@ -967,18 +1697,13 @@ ImageCache::Image* ImageCache::FindResolveSource(const VideoCore::ImageInfo& req
             desc.SampleDesc.Count != requested.num_samples ||
             !CompatibleTypelessView(desc.Format, format))
             return nullptr;
-        if (image->msaa &&
-            (image->native_layers != layers || desc.MipLevels != destination_levels)) {
-            // A different array size needs the shader path. Keep the old exact-size
-            // staging route if the source format cannot be loaded by that shader.
-            constexpr auto required = D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
-                                      D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
-                                      D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
+        if (image->msaa) {
             D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
-            if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
-                FAILED(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+            if (FAILED(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
                                                              sizeof(support))) ||
-                (support.Support1 & required) != required)
+                (!CanResolveColorNatively(device->Device(), format, support.Support1,
+                                          partial_destination, uses_fmask) &&
+                 !CanResolveColorWithShader(support.Support1, desc.Flags)))
                 return nullptr;
         }
         selected = image.get();
@@ -1063,20 +1788,26 @@ bool ImageCache::RequestDownloads(std::span<const ResourceCache::Range> ranges, 
     }
     return found;
 }
-void ImageCache::InvalidateCpu(std::span<const ResourceCache::Range> ranges, bool all) {
+bool ImageCache::InvalidateCpu(std::span<const ResourceCache::Range> ranges, bool all,
+                               const Image* preserve) {
+    bool changed{};
     for (auto& [key, image] : images) {
+        if (image.get() == preserve)
+            continue;
         if (!(all || std::ranges::any_of(ranges, [&](const auto& range) {
                   return Overlaps(*image, range.address, range.size);
               })))
             continue;
         if (image->written || image->stencil_written)
             throw std::runtime_error("CPU invalidation requires GPU image writeback first");
+        changed |= image->resident && !image->cpu_dirty;
         image->cpu_dirty = true;
         image->resident = false;
         image->guest.clear();
         image->stencil_guest.clear();
         ++statistics.cpu_invalidations;
     }
+    return changed;
 }
 u64 ImageCache::MemoryBytes() const {
     u64 bytes = native_bytes + allocator.Stats().live_bytes + transfers.MemoryBytes();
@@ -1639,10 +2370,10 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
     }
     const bool promoted_depth = has_stencil && info.pixel_format == vk::Format::eD16UnormS8Uint;
     DXGI_FORMAT dsv_format = view_format;
-    if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && IsPackedFloatStorage(view_format) &&
+    if ((flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && IsPackedColorStorage(view_format) &&
         (multisampled ||
-         !SupportsPackedFloatStorage(device->Device(), view_format, info.props.is_volume, false)))
-        throw std::runtime_error("D3D12 device cannot allocate a packed-float storage image");
+         !SupportsPackedColorStorage(device->Device(), view_format, info.props.is_volume, false)))
+        throw std::runtime_error("D3D12 device cannot allocate a packed color storage image");
     if (info.props.is_depth && !has_stencil) {
         if (view_format == DXGI_FORMAT_D16_UNORM)
             format = DXGI_FORMAT_R16_TYPELESS;
@@ -1811,21 +2542,24 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
             const bool whole_allocations = !other->base_layer && !base_layer &&
                                            other->native_layers == other->info.resources.layers &&
                                            layer_count == info.resources.layers;
+            const bool contained_layers =
+                other->base_layer >= base_layer &&
+                u64(other->base_layer) + other->native_layers <= u64(base_layer) + layer_count;
             const bool color_depth =
                 same_layers && MatchesColorDepthAlias(other->info, info, format);
-            const bool color_msaa_depth = same_layers &&
+            const bool color_msaa_depth = contained_layers &&
                                           (MatchesColorMsaaDepthLayout(other->info, info) ||
                                            MatchesColorMsaaDepthLayout(info, other->info)) &&
                                           same_primary_backing(*other);
             const bool array_volume = whole_allocations &&
                                       MatchesVolumeAliasPrefix(other->info, info) &&
                                       same_primary_backing(*other);
-            const bool contained_layers =
-                other->base_layer >= base_layer &&
-                u64(other->base_layer) + other->native_layers <= u64(base_layer) + layer_count;
             const bool same_color_storage = contained_layers &&
                                             MatchesColorStoragePrefix(other->info, info) &&
                                             same_primary_backing(*other);
+            const bool color_mip =
+                !same_color_storage &&
+                FindColorMipTarget(*other, info, base_layer, layer_count).has_value();
             const bool same_depth_storage =
                 contained_layers && other->has_depth && other->has_stencil == has_stencil &&
                 MatchesDepthStencilStorage(other->info, info) && same_primary_backing(*other) &&
@@ -1836,9 +2570,9 @@ ImageCache::Image& ImageCache::GetImage(const VideoCore::ImageInfo& info, DXGI_F
                 !other->resident || other->cpu_dirty || other->download_requested ||
                 other->invalidate_after_download ||
                 (!color_msaa_depth && other->Native()->GetDesc().Format != format) ||
-                (!same_depth_storage &&
-                 (!other->written || other->stencil_written ||
-                  (!color_depth && !color_msaa_depth && !array_volume && !same_color_storage)))) {
+                (!same_depth_storage && (!other->written || other->stencil_written ||
+                                         (!color_depth && !color_msaa_depth && !array_volume &&
+                                          !same_color_storage && !color_mip)))) {
                 migration_source = nullptr;
                 break;
             }
@@ -2165,11 +2899,17 @@ void ImageCache::CopyRows(Image& image, void* data, bool upload) {
     for (u32 mip = 0; mip < image.info.resources.levels; ++mip) {
         const auto layout = image.info.props.is_depth ? DepthTransferLayout(image.info, mip)
                                                       : image.info.mips_layout[mip];
-        const u64 pitch =
-            (image.info.props.is_block ? std::max<u32>((layout.pitch + 3) / 4, 1) : layout.pitch) *
-            (image.info.num_bits / 8);
-        const u64 height =
-            image.info.props.is_block ? std::max<u32>((layout.height + 3) / 4, 1) : layout.height;
+        const bool linear_bc = image.info.props.is_block && !image.info.props.is_tiled;
+        const auto stored_bc = linear_bc ? DescribeLinearBcMip(image.info, mip) : std::nullopt;
+        if (linear_bc && (!stored_bc || layout.offset != mip_offset))
+            throw std::runtime_error("Invalid D3D12 linear BC mip layout");
+        const u64 storage_pitch = stored_bc                   ? stored_bc->pitch_blocks
+                                  : image.info.props.is_block ? (u32(layout.pitch) + 3) / 4
+                                                              : layout.pitch;
+        const u64 height = stored_bc                   ? stored_bc->rows
+                           : image.info.props.is_block ? (u32(layout.height) + 3) / 4
+                                                       : layout.height;
+        const u64 pitch = storage_pitch * (image.info.num_bits / 8);
         for (u32 layer = 0; layer < image.native_layers * image.info.num_samples; ++layer) {
             const u32 subresource = mip + layer * image.info.resources.levels;
             const auto& footprint = image.footprints[subresource];
@@ -2184,6 +2924,9 @@ void ImageCache::CopyRows(Image& image, void* data, bool upload) {
             const u64 rgb96_host_row_bytes = u64(footprint.Footprint.Width) * 16;
             const u64 packed_host_row_bytes = u64(footprint.Footprint.Width) * (packed_r5 ? 2 : 16);
             if (guest_row_bytes > pitch || image.rows[subresource] > height ||
+                (stored_bc && footprint.Footprint.Depth > stored_bc->depth_slices) ||
+                (expanded_rgb96 &&
+                 image.row_bytes[subresource] != u64(footprint.Footprint.Width) * 16) ||
                 (guest_depth24 && image.info.num_bits != 32) ||
                 (image.promoted_depth && image.info.num_bits != 16) ||
                 ((guest_depth24 || image.promoted_depth) &&
@@ -2895,6 +3638,7 @@ void ImageCache::PrepareDownloads(ID3D12GraphicsCommandList* commands) {
 }
 void ImageCache::RecordColorMsaaDepthAlias(Image& source, Image& destination,
                                            ID3D12GraphicsCommandList* commands,
+                                           u32 first_destination_layer,
                                            ID3D12Resource* color_intermediate) {
     const bool to_depth = destination.info.props.is_depth;
     auto& depth = to_depth ? destination : source;
@@ -2905,12 +3649,140 @@ void ImageCache::RecordColorMsaaDepthAlias(Image& source, Image& destination,
     else if (!color_intermediate)
         Barrier(destination, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
     auto* target = color_intermediate ? color_intermediate : color.Native();
-    transfers.RecordColorMsaaDepthAlias(commands, target, depth.Native(), *depth.msaa,
-                                        ConvertImageFormat(color.info.pixel_format), to_depth);
+    transfers.RecordColorMsaaDepthAlias(
+        commands, target, depth.Native(), *depth.msaa, ConvertImageFormat(color.info.pixel_format),
+        to_depth, color_intermediate ? 0 : first_destination_layer, source.native_layers);
 }
 
+void ImageCache::CopyColorBytes(Image& source, Image& destination,
+                                ID3D12GraphicsCommandList* commands, u32 first_source_layer,
+                                Microsoft::WRL::ComPtr<ID3D12Resource>& copy_scratch) {
+    if (!CanStageColorByteCopy(source.info, destination.info) || source.msaa)
+        throw std::runtime_error("Invalid staged D3D12 color byte copy");
+    const u32 layers = destination.native_layers;
+    const u32 width = source.info.size.width;
+    const u32 height = source.info.size.height;
+    const bool block = source.info.props.is_block;
+    const bool dst_block = destination.info.props.is_block;
+    if (destination.msaa || source.logic_op || destination.logic_op ||
+        source.info.props.is_volume || destination.info.props.is_volume ||
+        source.info.props.is_depth || destination.info.props.is_depth || !width || !height ||
+        first_source_layer >= source.native_layers || !layers ||
+        layers > source.native_layers - first_source_layer)
+        throw std::runtime_error("Invalid D3D12 color resolve or copy source or destination");
+    if (source.Native() == destination.Native())
+        return;
+    const DXGI_FORMAT format = ConvertImageFormat(source.info.pixel_format);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT src_layout{}, dst_layout{};
+    u64 layer_stride{};
+    {
+        const auto from = source.Native()->GetDesc();
+        const auto to = destination.Native()->GetDesc();
+        const auto dst_format = ConvertImageFormat(destination.info.pixel_format);
+        const auto compatible = [](const D3D12_RESOURCE_DESC& desc, const Image& image,
+                                   DXGI_FORMAT view) {
+            return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                   !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
+                   desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == image.native_layers &&
+                   desc.MipLevels == image.info.resources.levels &&
+                   desc.Width == image.info.size.width && desc.Height == image.info.size.height &&
+                   CompatibleTypelessView(desc.Format, view);
+        };
+        if (!compatible(from, source, format) || !compatible(to, destination, dst_format) ||
+            (block && BcBlockBytes(format) * 8 != source.info.num_bits) ||
+            (dst_block && BcBlockBytes(dst_format) * 8 != destination.info.num_bits))
+            throw std::runtime_error("Incompatible D3D12 native formats for color byte copy");
+        {
+            const u32 storage_rows = block ? height / 4 : height;
+            const u32 storage_columns = block ? width / 4 : width;
+            const auto footprint = [&](const D3D12_RESOURCE_DESC& desc,
+                                       D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed) {
+                D3D12_FEATURE_DATA_FORMAT_INFO planes{desc.Format};
+                u32 rows{};
+                u64 row_bytes{}, bytes{};
+                if (FAILED(device->Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &planes,
+                                                                 sizeof(planes))) ||
+                    planes.PlaneCount != 1)
+                    return false;
+                device->Device()->GetCopyableFootprints(&desc, 0, 1, 0, &placed, &rows, &row_bytes,
+                                                        &bytes);
+                const auto& fp = placed.Footprint;
+                return bytes != UINT64_MAX && !placed.Offset && rows == storage_rows &&
+                       row_bytes == u64(storage_columns) * (source.info.num_bits / 8) &&
+                       row_bytes <= fp.RowPitch &&
+                       !(fp.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) &&
+                       fp.Width == desc.Width && fp.Height == desc.Height && fp.Depth == 1 &&
+                       CompatibleTypelessView(desc.Format, fp.Format);
+            };
+            const u32 dst_unit_extent = dst_block ? 4 : 1;
+            auto dst_region = to;
+            dst_region.Width = u64(storage_columns) * dst_unit_extent;
+            dst_region.Height = storage_rows * dst_unit_extent;
+            dst_region.DepthOrArraySize = dst_region.MipLevels = 1;
+            dst_region.Alignment = 0;
+            dst_region.Flags = D3D12_RESOURCE_FLAG_NONE;
+            if (dst_region.Width > to.Width || dst_region.Height > to.Height ||
+                !footprint(from, src_layout) || !footprint(dst_region, dst_layout) ||
+                src_layout.Footprint.RowPitch != dst_layout.Footprint.RowPitch)
+                throw std::runtime_error("D3D12 color byte copy has incompatible row footprints");
+            constexpr u64 alignment = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+            constexpr u64 MaxScratchBytes = 32ULL * 1024 * 1024;
+            layer_stride = (u64(storage_rows) * src_layout.Footprint.RowPitch + alignment - 1) &
+                           ~(alignment - 1);
+            if (!layer_stride || layer_stride > MaxScratchBytes / layers || copy_scratch)
+                throw std::runtime_error("D3D12 color byte copy exceeds its staging budget");
+            D3D12_HEAP_PROPERTIES heap{};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC buffer{};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = layer_stride * layers;
+            buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            winrt::check_hresult(Core::Uwp::AllocateMemory([&] {
+                return device->Device()->CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                    IID_PPV_ARGS(&copy_scratch));
+            }));
+        }
+    }
+    Upload(source, commands);
+    Upload(destination, commands);
+    Barrier(source, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Barrier(destination, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
+    texture.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    texture.pResource = source.Native();
+    buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    buffer.pResource = copy_scratch.Get();
+    buffer.PlacedFootprint = src_layout;
+    for (u32 layer = 0; layer < layers; ++layer) {
+        texture.SubresourceIndex =
+            DepthSubresource(0, first_source_layer + layer, source.info.resources.levels);
+        buffer.PlacedFootprint.Offset = layer * layer_stride;
+        commands->CopyTextureRegion(&buffer, 0, 0, 0, &texture, nullptr);
+    }
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {copy_scratch.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    commands->ResourceBarrier(1, &barrier);
+    texture.pResource = destination.Native();
+    buffer.PlacedFootprint = dst_layout;
+    for (u32 layer = 0; layer < layers; ++layer) {
+        texture.SubresourceIndex = DepthSubresource(0, layer, destination.info.resources.levels);
+        buffer.PlacedFootprint.Offset = layer * layer_stride;
+        commands->CopyTextureRegion(&texture, 0, 0, 0, &buffer, nullptr);
+    }
+    destination.written = true;
+}
 void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsCommandList* commands,
-                         u32 first_source_layer, ID3D12Resource* fmask) {
+                         u32 first_source_layer, ID3D12Resource* fmask, u32 coverage_samples,
+                         Microsoft::WRL::ComPtr<ID3D12Resource>& copy_scratch) {
+    if (!fmask && CanStageColorByteCopy(source.info, destination.info)) {
+        CopyColorBytes(source, destination, commands, first_source_layer, copy_scratch);
+        return;
+    }
     const u32 layers = destination.native_layers;
     const bool multisampled = bool(source.msaa);
     const bool a2_sint_msaa_resolve =
@@ -3033,6 +3905,7 @@ void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsComman
     if (source.Native() == destination.Native())
         return;
     const DXGI_FORMAT format = ConvertImageFormat(source.info.pixel_format);
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList1> region_commands;
     bool shader_resolve =
         multisampled && (fmask || (IsIntegerResolveFormat(format) && !a2_sint_msaa_resolve));
     if (multisampled) {
@@ -3046,6 +3919,14 @@ void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsComman
             source.Native()->GetDesc().Height != destination.Native()->GetDesc().Height ||
             (!a2_sint_msaa_resolve &&
              !(support.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE));
+        const bool converted = IsExpandedSrgbFormat(source.info.pixel_format) ||
+                               IsExpandedRgb96Format(source.info.pixel_format) ||
+                               a2_sint_msaa_resolve;
+        if (!converted &&
+            CanResolveColorNatively(device->Device(), format, support.Support1, !same_extent,
+                                    fmask != nullptr) &&
+            (same_extent || SUCCEEDED(commands->QueryInterface(IID_PPV_ARGS(&region_commands)))))
+            shader_resolve = false;
         const auto required =
             (shader_resolve || expanded_srgb_msaa_resolve)
                 ? D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD
@@ -3172,7 +4053,7 @@ void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsComman
         SetSamplePositions(commands, 1, {});
         transfers.RecordResolve(commands, source.Native(), destination.Native(), *source.msaa,
                                 fmask, format, source.info.size.width, source.info.size.height,
-                                first_source_layer, layers);
+                                first_source_layer, layers, coverage_samples);
     } else if (expanded_srgb_msaa_resolve) {
         Barrier(source, commands, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Barrier(destination, commands, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -3205,7 +4086,17 @@ void ImageCache::Resolve(Image& source, Image& destination, ID3D12GraphicsComman
         }
     } else if (multisampled) {
         Barrier(source, commands, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
-        if (same_extent) {
+        if (region_commands) {
+            Barrier(destination, commands, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+            D3D12_RECT region{0, 0, LONG(source.info.size.width), LONG(source.info.size.height)};
+            for (u32 layer = 0; layer < layers; ++layer)
+                region_commands->ResolveSubresourceRegion(
+                    destination.Native(),
+                    DepthSubresource(0, layer, destination.info.resources.levels), 0, 0,
+                    source.Native(),
+                    DepthSubresource(0, first_source_layer + layer, source.info.resources.levels),
+                    &region, format, D3D12_RESOLVE_MODE_AVERAGE);
+        } else if (same_extent) {
             Barrier(destination, commands, D3D12_RESOURCE_STATE_RESOLVE_DEST);
             for (u32 layer = 0; layer < layers; ++layer) {
                 commands->ResolveSubresource(

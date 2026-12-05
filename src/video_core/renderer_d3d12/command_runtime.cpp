@@ -35,13 +35,37 @@ constexpr u32 CmaskColorWithExplicitFmask(u32 coverage_log2) {
     return CmaskColorWithZeroFmask | coverage_log2;
 }
 
+struct FmaskResolveEncoding {
+    AmdGpu::DataFormat storage;
+    u32 bits_per_sample;
+};
+
+std::optional<FmaskResolveEncoding> GetFmaskResolveEncoding(u32 coverage_log2, u32 fragments_log2) {
+    using F = AmdGpu::DataFormat;
+    if (fragments_log2 == 0 && coverage_log2 >= 1 && coverage_log2 <= 4)
+        return FmaskResolveEncoding{coverage_log2 == 4 ? F::Format16 : F::Format8, 1};
+    if (coverage_log2 == 4 && fragments_log2 >= 1 && fragments_log2 <= 3)
+        return fragments_log2 == 1 ? FmaskResolveEncoding{F::Format32, 2}
+                                   : FmaskResolveEncoding{F::Format32_32, 4};
+    if (coverage_log2 == 1 && fragments_log2 == 1)
+        return FmaskResolveEncoding{F::Format8, 1};
+    if (coverage_log2 == 2 && (fragments_log2 == 1 || fragments_log2 == 2))
+        return FmaskResolveEncoding{F::Format8, 2};
+    if (coverage_log2 == 3 && fragments_log2 == 1)
+        return FmaskResolveEncoding{F::Format16, 2};
+    if (coverage_log2 == 3 && (fragments_log2 == 2 || fragments_log2 == 3))
+        return FmaskResolveEncoding{F::Format32, 4};
+    return std::nullopt;
+}
+
 VideoCore::ImageInfo FmaskResolveLayout(const AmdGpu::ColorBuffer& buffer,
-                                        const VideoCore::ImageInfo& source) {
+                                        const VideoCore::ImageInfo& source, bool allow_eqaa) {
     const u32 samples = source.num_samples;
     const u32 coverage_log2 = buffer.attrib.num_samples_log2;
     const u32 fragments_log2 = buffer.attrib.num_fragments_log2;
-    if (!buffer.info.compression || !buffer.FmaskAddress() || coverage_log2 < 1 ||
-        coverage_log2 > 3 || fragments_log2 != coverage_log2 || samples != (1u << fragments_log2) ||
+    const auto encoding = GetFmaskResolveEncoding(coverage_log2, fragments_log2);
+    if (!buffer.info.compression || !buffer.FmaskAddress() || !encoding ||
+        (!allow_eqaa && fragments_log2 != coverage_log2) || samples != (1u << fragments_log2) ||
         buffer.info.dcc_enable || buffer.info.cmask_addr_type || buffer.attrib.fmask_bank_height ||
         buffer.info.fmask_compression_disable_ci || buffer.info.fmask_compress_1frag_only ||
         AmdGpu::IsInteger(buffer.GetNumberFmt()))
@@ -62,8 +86,7 @@ VideoCore::ImageInfo FmaskResolveLayout(const AmdGpu::ColorBuffer& buffer,
     descriptor.pitch = pitch - 1;
     descriptor.tiling_index = u32(buffer.attrib.fmask_tile_mode_index);
     descriptor.alt_tile_mode = source.alt_tile;
-    descriptor.data_format =
-        u64(samples == 8 ? AmdGpu::DataFormat::Format32 : AmdGpu::DataFormat::Format8);
+    descriptor.data_format = u64(encoding->storage);
     descriptor.num_format = u64(AmdGpu::NumberFormat::Uint);
     if (descriptor.GetTileMode() != AmdGpu::TileMode::Thin2DThin &&
         descriptor.GetTileMode() != AmdGpu::TileMode::Thin3DThin)
@@ -563,7 +586,10 @@ std::vector<ImageCache::Watch> CommandRuntime::ResourceWatches() const {
 }
 void CommandRuntime::SynchronizeBuffers(std::span<const ResourceCache::Range> ranges,
                                         bool invalidate, bool all) {
-    if (resources.RequestDownloads(ranges, all)) {
+    if (!all && ranges.empty())
+        return;
+    bool changed = resources.RequestDownloads(ranges, all);
+    if (changed) {
         if (buffer_commands_open)
             throw std::runtime_error("D3D12 buffer ownership must be resolved before recording");
         struct Scope {
@@ -587,12 +613,17 @@ void CommandRuntime::SynchronizeBuffers(std::span<const ResourceCache::Range> ra
         recording.completed = true;
     }
     if (invalidate) {
-        resources.InvalidateCpu(ranges, all);
-        inputs.InvalidateCpu(ranges, all);
+        changed |= resources.InvalidateCpu(ranges, all);
+        changed |= inputs.InvalidateCpu(ranges, all);
     }
-    UpdateImageWatches();
+    if (changed)
+        UpdateImageWatches();
 }
 void CommandRuntime::UpdateImageWatches() {
+    if (coordinator) {
+        coordinator->UpdateImageWatches();
+        return;
+    }
     if (!contexts.empty() && image_watches) {
         auto watches = ResourceWatches();
         for (auto& context : contexts) {
@@ -626,7 +657,10 @@ void CommandRuntime::SynchronizeImages(std::span<const ResourceCache::Range> ran
                                        bool invalidate, bool all) {
     if (synchronizing_images)
         throw std::runtime_error("Recursive D3D12 image synchronization");
-    if (images.RequestDownloads(ranges, all)) {
+    if (!all && ranges.empty())
+        return;
+    bool changed = images.RequestDownloads(ranges, all);
+    if (changed) {
         struct Scope {
             bool& value;
             ~Scope() { value = false; }
@@ -650,8 +684,9 @@ void CommandRuntime::SynchronizeImages(std::span<const ResourceCache::Range> ran
         recording.completed = true;
     }
     if (invalidate)
-        images.InvalidateCpu(ranges, all);
-    UpdateImageWatches();
+        changed |= images.InvalidateCpu(ranges, all);
+    if (changed)
+        UpdateImageWatches();
 }
 std::shared_ptr<void> CommandRuntime::AcquireCpuAccess(VAddr address, u64 size, bool write) {
     std::unique_lock parent_lock{mutex};
@@ -659,11 +694,9 @@ std::shared_ptr<void> CommandRuntime::AcquireCpuAccess(VAddr address, u64 size, 
     DrainContexts({&requested, 1}, false);
     for (auto& context : contexts)
         if (!context->completing && !context->recording_context && !context->synchronizing_images) {
-            const auto watches = context->ResourceWatches();
-            if (context->completion && std::ranges::any_of(watches, [&](const auto& watch) {
-                    return watch.dirty &&
-                           resources.Aliases(address, size, watch.address, watch.size);
-                }))
+            if (context->completion &&
+                (context->resources.HasPendingWrites(address, size) ||
+                 context->images.HasPendingWrites(address, size)))
                 context->CompleteContext();
             static_cast<void>(context->AcquireCpuAccess(address, size, write));
         }
@@ -679,6 +712,9 @@ std::shared_ptr<void> CommandRuntime::AcquireCpuAccess(VAddr address, u64 size, 
     if (failed)
         throw std::runtime_error("CPU access to failed D3D12 image owner");
     if (buffer_commands_open || recording_context || synchronizing_images || completing)
+        return access;
+    if (!write && !resources.HasPendingWrites(address, size) &&
+        !images.HasPendingWrites(address, size))
         return access;
     const ResourceCache::Range range{address, size};
     SynchronizeBuffers({&range, 1}, write);
@@ -700,6 +736,26 @@ std::shared_ptr<void> CommandRuntime::AcquireMemoryMappingAccess() {
     inputs.InvalidateMappings();
     return std::make_shared<ImageMappingAccess>(*this);
 }
+bool CommandRuntime::CanReadResidentColorMip(const ImageCache::Image& image) {
+    if (failed || completion || buffer_commands_open || synchronizing_images || !acquire_memory ||
+        image_mapping_count.load() || (coordinator && coordinator->image_mapping_count.load()))
+        return false;
+    const auto& info = image.info;
+    const auto has_buffer_writer = [&](const CommandRuntime& runtime) {
+        return runtime.resources.HasPendingWrites(info.guest_address, info.guest_size);
+    };
+    const auto external_conflict = [&](const CommandRuntime& runtime) {
+        return has_buffer_writer(runtime) ||
+               runtime.images.HasPendingWrites(info.guest_address, info.guest_size);
+    };
+    return !has_buffer_writer(*this) &&
+           !resources.HasRepeatedBacking(info.guest_address, info.guest_size) &&
+           (!coordinator || (!external_conflict(*coordinator) &&
+                             std::ranges::none_of(coordinator->contexts, [&](const auto& peer) {
+                                 return peer.get() != this && external_conflict(*peer);
+                             })));
+}
+
 bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
                                           ImageCache::Image& destination) {
     const bool copy_primary = source.written;
@@ -755,10 +811,15 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
                                      !destination.info.props.is_depth && a.SampleDesc.Count > 1 &&
                                      b.SampleDesc.Count == 1;
     const bool shader_depth_alias = color_to_msaa_depth || msaa_depth_to_color;
+    const auto color_mip =
+        same_color_storage && b.MipLevels > 1
+            ? images.FindColorMipTarget(source, destination.info, destination.base_layer,
+                                        destination.native_layers)
+            : std::nullopt;
     if ((!a_volume && a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
         (!b_volume && b.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) ||
-        a.Format == DXGI_FORMAT_UNKNOWN || b.Format == DXGI_FORMAT_UNKNOWN || a.Width != b.Width ||
-        a.Height != b.Height || !a.SampleDesc.Count ||
+        a.Format == DXGI_FORMAT_UNKNOWN || b.Format == DXGI_FORMAT_UNKNOWN ||
+        (!color_mip && (a.Width != b.Width || a.Height != b.Height)) || !a.SampleDesc.Count ||
         (!shader_depth_alias && (a.Format != b.Format || a.SampleDesc.Count != b.SampleDesc.Count ||
                                  a.SampleDesc.Quality != b.SampleDesc.Quality)))
         return false;
@@ -772,7 +833,29 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
     bool expand_color{};
     Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
     u32 first_destination_layer{};
-    if (same_color_storage) {
+    if (color_mip) {
+        const u32 mip = color_mip->mip;
+        if (!a.MipLevels || !a.DepthOrArraySize || a.MipLevels != source.info.resources.levels ||
+            b.MipLevels != destination.info.resources.levels || mip >= b.MipLevels ||
+            a.MipLevels > b.MipLevels - mip ||
+            (a_volume ? (color_mip->layer || a.DepthOrArraySize != source.info.size.depth ||
+                         b.DepthOrArraySize != destination.info.size.depth ||
+                         a.DepthOrArraySize != std::max(1u, u32(b.DepthOrArraySize) >> mip))
+                      : (a.DepthOrArraySize != source.native_layers ||
+                         b.DepthOrArraySize != destination.native_layers ||
+                         color_mip->layer >= b.DepthOrArraySize ||
+                         a.DepthOrArraySize > b.DepthOrArraySize - color_mip->layer)) ||
+            a.SampleDesc.Count != 1 || (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            (b.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
+            a.Width != std::max<u64>(1, b.Width >> mip) ||
+            a.Height != std::max(1u, b.Height >> mip))
+            return false;
+        D3D12_FEATURE_DATA_FORMAT_INFO format_info{a.Format};
+        if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format_info,
+                                                        sizeof(format_info))) ||
+            format_info.PlaneCount != 1)
+            return false;
+    } else if (same_color_storage) {
         if (multisampled &&
             (a_volume || b_volume || a.MipLevels != 1 || b.MipLevels != 1 ||
              source.info.meta_info.cmask_addr || destination.info.meta_info.cmask_addr ||
@@ -839,17 +922,19 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
             source.logic_op || destination.logic_op || !depth.sample_positions.empty() ||
             color.info.num_samples != 1 || samples != depth.info.num_samples ||
             a.SampleDesc.Quality || b.SampleDesc.Quality || a.MipLevels != 1 || b.MipLevels != 1 ||
-            a.DepthOrArraySize != b.DepthOrArraySize ||
-            a.DepthOrArraySize != source.native_layers ||
+            !a.DepthOrArraySize || a.DepthOrArraySize != source.native_layers ||
             b.DepthOrArraySize != destination.native_layers ||
-            source.base_layer != destination.base_layer || (samples != 2 && samples != 4) ||
-            format != (samples == 2 ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16G16B16A16_UNORM) ||
+            source.base_layer < destination.base_layer ||
+            GetD16AliasEncoding(format, samples) == D16AliasEncoding::Unsupported ||
             depth_desc.Format != DXGI_FORMAT_R16_TYPELESS ||
             !(depth_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
             (color_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
             ((color_to_msaa_depth ? color_desc.Flags : depth_desc.Flags) &
              D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
             !CompatibleTypelessView(color_desc.Format, format))
+            return false;
+        first_destination_layer = source.base_layer - destination.base_layer;
+        if (u64(first_destination_layer) + a.DepthOrArraySize > b.DepthOrArraySize)
             return false;
         D3D12_FEATURE_DATA_FORMAT_SUPPORT load{color_to_msaa_depth ? format
                                                                    : DXGI_FORMAT_R16_UNORM};
@@ -869,6 +954,7 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
             if (!(b.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
                 // Keep pure SRV/UAV images in their original native allocation class.
                 auto temp = b;
+                temp.DepthOrArraySize = a.DepthOrArraySize;
                 temp.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
                 constexpr u64 max_scratch = 64ULL * 1024 * 1024;
                 const auto allocation = device.Device()->GetResourceAllocationInfo(0, 1, &temp);
@@ -898,11 +984,12 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
     if (mixed) {
         const auto& array_desc = a_volume ? b : a;
+        const bool block = source.info.props.is_block;
         if (source.info.props.is_depth || destination.info.props.is_depth || source.has_stencil ||
             destination.has_stencil || source.info.props.is_volume != a_volume ||
-            destination.info.props.is_volume != b_volume || source.info.props.is_block ||
-            destination.info.props.is_block || source.base_layer || destination.base_layer ||
-            !a.DepthOrArraySize || !b.DepthOrArraySize || !a.MipLevels ||
+            destination.info.props.is_volume != b_volume ||
+            block != destination.info.props.is_block || source.base_layer ||
+            destination.base_layer || !a.DepthOrArraySize || !b.DepthOrArraySize || !a.MipLevels ||
             a.MipLevels > b.MipLevels || a.MipLevels != source.info.resources.levels ||
             b.MipLevels != destination.info.resources.levels || b.MipLevels > VideoCore::MAX_MIPS)
             return false;
@@ -918,7 +1005,11 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
         for (u32 mip = 0; mip < a.MipLevels; ++mip) {
             const u32 slices = mip_slices(a, mip);
             const u32 dest_slices = mip_slices(b, mip);
-            if (slices > dest_slices)
+            // A volume-to-array copy selects one Z slice with an explicit
+            // source box. Keep every copied BC mip aligned to whole blocks.
+            if (slices > dest_slices ||
+                (block &&
+                 ((std::max<u64>(1, a.Width >> mip) | std::max(1u, a.Height >> mip)) & 3u)))
                 return false;
             slice_count += slices;
             initialize_mixed |= slices != dest_slices;
@@ -929,8 +1020,13 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
             const auto packed = ColorCarrierBytes(GpuColorTransferPacking(info));
             return packed ? packed : info.num_bits / 8;
         };
-        const u32 texel_bytes = native_texel_bytes(source.info);
-        if (!texel_bytes || texel_bytes != native_texel_bytes(destination.info) ||
+        const u32 unit_bytes = block ? BcBlockBytes(a.Format) : native_texel_bytes(source.info);
+        const u32 dest_unit_bytes =
+            block ? BcBlockBytes(b.Format) : native_texel_bytes(destination.info);
+        if (!unit_bytes || unit_bytes != dest_unit_bytes ||
+            (block && (unit_bytes * 8 != source.info.num_bits ||
+                       unit_bytes * 8 != destination.info.num_bits || a.SampleDesc.Count != 1 ||
+                       b.SampleDesc.Count != 1)) ||
             (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
             (b.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
             return false;
@@ -960,10 +1056,12 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
                 const auto& fp = layout.Footprint;
                 const u64 width = std::max<u64>(array_desc.Width >> mip, 1);
                 const u32 height = std::max(array_desc.Height >> mip, 1u);
+                const u32 expected_rows = block ? height / 4 : height;
+                const u64 units_per_row = block ? width / 4 : width;
                 if (layout.Offset || fp.RowPitch % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT ||
-                    rows != height || fp.Width != width || fp.Height != height || fp.Depth != 1 ||
-                    !CompatibleTypelessView(array_desc.Format, fp.Format) ||
-                    row_bytes != width * texel_bytes || row_bytes > fp.RowPitch)
+                    rows != expected_rows || fp.Width != width || fp.Height != height ||
+                    fp.Depth != 1 || !CompatibleTypelessView(array_desc.Format, fp.Format) ||
+                    row_bytes != units_per_row * unit_bytes || row_bytes > fp.RowPitch)
                     return false;
                 const u64 extent = u64(rows - 1) * fp.RowPitch + row_bytes;
                 for (u32 z = 0; z < mip_slices(a, mip); ++z) {
@@ -1006,7 +1104,8 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
     const bool initialize_depth =
         same_depth_storage && (a.DepthOrArraySize != b.DepthOrArraySize || !copy_primary ||
                                (destination.has_stencil && !copy_stencil));
-    if (expand_color || initialize_mixed || initialize_depth) {
+    const bool initialize_alias = shader_depth_alias && a.DepthOrArraySize < b.DepthOrArraySize;
+    if (color_mip || expand_color || initialize_mixed || initialize_depth || initialize_alias) {
         // Destination-only slices/mips/planes still belong to guest memory.
         // Load them before replacing the authoritative GPU subresources.
         destination.resident = false;
@@ -1032,7 +1131,8 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
         if (msaa_depth_to_color)
             image_migration_scratch = std::move(scratch);
         auto* intermediate = msaa_depth_to_color ? image_migration_scratch.Get() : nullptr;
-        images.RecordColorMsaaDepthAlias(source, destination, commands.Get(), intermediate);
+        images.RecordColorMsaaDepthAlias(source, destination, commands.Get(),
+                                         first_destination_layer, intermediate);
         if (intermediate) {
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -1041,7 +1141,20 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
                                   D3D12_RESOURCE_STATE_COPY_SOURCE};
             commands->ResourceBarrier(1, &barrier);
             images.Barrier(destination, commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
-            commands->CopyResource(destination.Native(), intermediate);
+            if (!initialize_alias) {
+                commands->CopyResource(destination.Native(), intermediate);
+            } else {
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = intermediate;
+                from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                to.pResource = destination.Native();
+                to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                for (u32 layer = 0; layer < a.DepthOrArraySize; ++layer) {
+                    from.SubresourceIndex = layer;
+                    to.SubresourceIndex = first_destination_layer + layer;
+                    commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                }
+            }
         }
     } else if (same_depth_storage) {
         if (multisampled) {
@@ -1054,6 +1167,20 @@ bool CommandRuntime::MigrateResidentImage(ImageCache::Image& source,
                                              copy_primary, copy_stencil);
         if (multisampled && copy_primary)
             destination.sample_positions = source.sample_positions;
+    } else if (color_mip) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = source.Native();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = destination.Native();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const u32 layers = a_volume ? 1u : a.DepthOrArraySize;
+        for (u32 layer = 0; layer < layers; ++layer)
+            for (u32 mip = 0; mip < a.MipLevels; ++mip) {
+                from.SubresourceIndex = mip + layer * a.MipLevels;
+                to.SubresourceIndex =
+                    (color_mip->mip + mip) + (color_mip->layer + layer) * b.MipLevels;
+                commands->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            }
     } else if (expand_color) {
         D3D12_TEXTURE_COPY_LOCATION from{}, to{};
         from.pResource = source.Native();
@@ -1174,14 +1301,14 @@ u64 CommandRuntime::SubmitCommands(u64 fence) {
     return fence;
 }
 void CommandRuntime::MaterializeColorClear(const AmdGpu::ColorBuffer& buffer,
-                                           const VideoCore::ImageInfo& info,
-                                           bool decompress_fmask) {
+                                           const VideoCore::ImageInfo& info, bool decompress_fmask,
+                                           bool allow_eqaa_resolve) {
     if (!decompress_fmask && (!buffer.info.fast_clear || !buffer.cmask_base_address))
         return;
     auto lock = ProfileSample(runtime_profile, "runtime_lock", 512,
                               [&] { return std::unique_lock{mutex}; });
     const auto fmask =
-        decompress_fmask ? std::optional{FmaskResolveLayout(buffer, info)} : std::nullopt;
+        decompress_fmask ? std::optional{FmaskResolveLayout(buffer, info, false)} : std::nullopt;
     constexpr u64 budget = 64ULL * 1024 * 1024;
     const u64 cmask_size = CmaskBytes(buffer);
     if (info.guest_size > budget ||
@@ -1203,7 +1330,7 @@ void CommandRuntime::MaterializeColorClear(const AmdGpu::ColorBuffer& buffer,
             ~Scope() { active = false; }
         } scope{context.recording_context};
         context.recording_context = true;
-        context.MaterializeColorClear(buffer, info, decompress_fmask);
+        context.MaterializeColorClear(buffer, info, decompress_fmask, allow_eqaa_resolve);
         return;
     }
     DrainContexts();
@@ -1230,11 +1357,12 @@ void CommandRuntime::MaterializeColorClear(const AmdGpu::ColorBuffer& buffer,
     const auto memory_access = acquire_memory ? acquire_memory(active_ranges) : nullptr;
     if (fmask && !memory_access)
         throw std::runtime_error("D3D12 FMASK decompression requires stable guest mappings");
-    MaterializeColorClearImpl(buffer, info, fmask ? &*fmask : nullptr);
+    MaterializeColorClearImpl(buffer, info, fmask ? &*fmask : nullptr, allow_eqaa_resolve);
 }
 void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer,
                                                const VideoCore::ImageInfo& info,
-                                               const VideoCore::ImageInfo* fmask) {
+                                               const VideoCore::ImageInfo* fmask,
+                                               bool allow_eqaa_resolve) {
     if (!fmask && (!buffer.info.fast_clear || !buffer.cmask_base_address))
         return;
     const u64 slice_bytes = (u64(buffer.cmask_slice.tile_max) + 1) * 128;
@@ -1258,11 +1386,18 @@ void CommandRuntime::MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer
     std::vector<Tile> fmask_zero_tiles;
     std::optional<CmaskAddress> address;
     const u32 coverage_log2 = buffer.attrib.num_samples_log2;
-    if (buffer.info.compression &&
-        (!coverage_log2 || coverage_log2 > 3 || buffer.attrib.num_fragments_log2 != coverage_log2))
+    const bool eqaa = buffer.info.compression && buffer.attrib.num_fragments_log2 != coverage_log2;
+    if (buffer.info.compression && (!coverage_log2 || coverage_log2 > (eqaa ? 4u : 3u)))
         throw std::runtime_error("Unsupported D3D12 CMASK sample/fragment configuration");
-    const u32 expanded_code = buffer.info.compression ? CmaskColorWithExplicitFmask(coverage_log2)
-                                                      : CmaskColorUncompressed;
+    if (eqaa) {
+        if (!allow_eqaa_resolve || fmask)
+            throw std::runtime_error("Unsupported D3D12 CMASK sample/fragment configuration");
+        // Only the documented implicit map is accepted with EQAA CMASK.
+        static_cast<void>(FmaskResolveLayout(buffer, info, true));
+    }
+    const u32 expanded_code = eqaa                      ? CmaskColorWithZeroFmask
+                              : buffer.info.compression ? CmaskColorWithExplicitFmask(coverage_log2)
+                                                        : CmaskColorUncompressed;
     // Eliminating a color clear alone does not write FMASK. Keep its logical zero
     // in CMASK rather than exposing stale per-pixel data as an explicit map.
     const bool keep_implicit_map = buffer.info.compression && buffer.FmaskAddress() && !fmask;
@@ -1523,9 +1658,9 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
             return resources.HasPendingWrites(range.address, range.size);
         });
     SynchronizeBuffers(image_ranges, true);
-    bindings.PrepareImages([&](ImageCache::Image& source, ImageCache::Image& destination) {
-        const auto& info = destination.info;
-        if (raw_conflict || (source.info.props.is_depth && !source.msaa) || info.props.is_depth ||
+    const auto exclusive_image = [&](const ImageCache::Image& image) {
+        const auto& info = image.info;
+        if (raw_conflict || info.props.is_depth ||
             (indirect_address &&
              resources.Aliases(info.guest_address, info.guest_size, indirect_address, 12)))
             return false;
@@ -1534,14 +1669,24 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
                                      range.size);
         };
         return std::ranges::count_if(image_ranges, overlaps) == 1 &&
-               std::ranges::none_of(cpu_ranges, overlaps) &&
-               MigrateResidentImage(source, destination);
-    });
+               std::ranges::none_of(cpu_ranges, overlaps);
+    };
+    bindings.PrepareImages(
+        [&](ImageCache::Image& source, ImageCache::Image& destination) {
+            return (!source.info.props.is_depth || source.msaa) && exclusive_image(destination) &&
+                   MigrateResidentImage(source, destination);
+        },
+        [&](const ImageCache::Image& source) {
+            return exclusive_image(source) && CanReadResidentColorMip(source);
+        });
     auto access_ranges = bindings.AccessRanges(border_colors);
     if (indirect_address)
         access_ranges.push_back({indirect_address, 12});
     const auto memory_access = acquire_memory ? acquire_memory(access_ranges) : nullptr;
-    resources.PrepareViews(bindings.GuestRanges());
+    if (!memory_access && bindings.HasResidentColorMips())
+        bindings.PrepareImages();
+    bindings.PrepareBuffers();
+    resources.PrepareViews(bindings.BufferRanges());
     ResourceCache::View indirect_view{};
     if (indirect_address) {
         const ResourceCache::Range range{indirect_address, 12};
@@ -1609,6 +1754,315 @@ void CommandRuntime::Dispatch(Shader::ShaderParams params, Shader::RuntimeInfo r
     FinishRecording(std::move(submission_lease), bindings.GdsBuffer(), bindings.CpuRanges(0, true),
                     nullptr, mapping_stable);
     recording.completed = true;
+}
+bool CommandRuntime::TryCopyResidentBuffer(VAddr destination, VAddr source, u32 size) {
+    return TryResidentBufferTransfer(destination, source, size, std::nullopt);
+}
+bool CommandRuntime::TryFillResidentBuffer(VAddr destination, u32 size, u32 value) {
+    return TryResidentBufferTransfer(destination, destination, size, value);
+}
+bool CommandRuntime::PrepareBufferFill() {
+    if (fill_cpu_descriptor.Heap() && fill_gpu_descriptor.Heap())
+        return true;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT_R32_UINT};
+    if (FAILED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support,
+                                                    sizeof(support))) ||
+        !(support.Support1 & D3D12_FORMAT_SUPPORT1_BUFFER) ||
+        !(support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) ||
+        !(support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+        return false;
+    fill_cpu_descriptor.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                                   false);
+    fill_gpu_descriptor.Initialize(device.Device(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1,
+                                   true);
+    return true;
+}
+void CommandRuntime::RecordBufferFill(const ResourceCache::PresentationWrite& target, u32 size,
+                                      u32 value) {
+    auto& buffer = *target.buffer;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_UINT;
+    view.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    view.Buffer.FirstElement = target.offset / sizeof(u32);
+    view.Buffer.NumElements = size / sizeof(u32);
+    // D3D12 requires the same view in two different heaps. These descriptors are
+    // private to this context and are only replaced after its fence completes.
+    const auto cpu = fill_cpu_descriptor.Cpu(0);
+    const auto gpu_slot = fill_gpu_descriptor.Cpu(0);
+    device.Device()->CreateUnorderedAccessView(buffer.native.Get(), nullptr, &view, cpu);
+    device.Device()->CopyDescriptorsSimple(1, gpu_slot, cpu,
+                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    ID3D12DescriptorHeap* heaps[]{fill_gpu_descriptor.Heap()};
+    commands->SetDescriptorHeaps(1, heaps);
+    resources.Barrier(buffer, commands.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const UINT values[]{value, 0, 0, 0};
+    commands->ClearUnorderedAccessViewUint(fill_gpu_descriptor.Gpu(0), cpu, buffer.native.Get(),
+                                           values, 0, nullptr);
+    // Keep the existing readback targets: the validated view is already covered
+    // by one of them, and the rest of the original dirty buffer is unmodified.
+    resources.Barrier(buffer, commands.Get(), D3D12_RESOURCE_STATE_COMMON);
+}
+bool CommandRuntime::TryResidentBufferTransfer(VAddr destination, VAddr source, u32 size,
+                                               std::optional<u32> fill) {
+    // Use whole guest pages so invalidating the destination cannot also
+    // invalidate unrelated bytes from the source or the same allocation.
+    constexpr u64 page_mask = 4095;
+    if (!destination || !source || !size || size > 16 * 1024 * 1024 ||
+        destination > UINT64_MAX - size || source > UINT64_MAX - size ||
+        ((destination | source | size) & page_mask))
+        return false;
+    std::scoped_lock lock{mutex};
+    if (contexts.empty() || !image_watches || failed || image_mapping_count.load() ||
+        (!fill && resources.Aliases(source, size, destination, size)))
+        return false;
+    const auto dst_backing = resources.Canonicalize(destination, size);
+    const auto src_backing = fill ? dst_backing : resources.Canonicalize(source, size);
+    if (!src_backing.physical || !dst_backing.physical ||
+        ((src_backing.address | dst_backing.address) & page_mask) ||
+        src_backing.address > UINT64_MAX - size || dst_backing.address > UINT64_MAX - size ||
+        (!fill && src_backing.address < dst_backing.address + size &&
+         dst_backing.address < src_backing.address + size))
+        return false;
+    const std::array<ResourceCache::Range, 2> ranges{{{source, size}, {destination, size}}};
+    const auto active_ranges = std::span{ranges}.subspan(fill ? 1 : 0);
+    DrainContexts(active_ranges, false);
+    if (images.HasPendingWrites(source, size) || images.HasPendingWrites(destination, size) ||
+        resources.HasPendingWrites(source, size) || resources.HasPendingWrites(destination, size))
+        return false;
+    CommandRuntime* owner{};
+    CommandRuntime* destination_owner{};
+    bool image_owner{}, image_at_destination{};
+    for (const auto& context : contexts) {
+        if (context->failed)
+            return false;
+        const bool owns_raw = context->resources.HasPendingWrites(source, size);
+        const bool owns_image = context->images.HasPendingWrites(source, size);
+        const bool writes_raw =
+            fill ? owns_raw : context->resources.HasPendingWrites(destination, size);
+        const bool writes_image =
+            fill ? owns_image : context->images.HasPendingWrites(destination, size);
+        if ((owns_raw && owns_image) || (writes_raw && writes_image) || (fill && owns_image))
+            return false;
+        if (writes_raw || writes_image) {
+            if (destination_owner)
+                return false;
+            destination_owner = context.get();
+            image_at_destination = writes_image;
+        }
+        const bool owns_input = owns_raw || owns_image;
+        if (owns_input) {
+            if (owner || context->completion || context->recording_context)
+                return false;
+            owner = context.get();
+            image_owner = owns_image;
+        }
+    }
+    if (!owner || !owner->acquire_memory || (destination_owner && destination_owner != owner))
+        return false;
+    // Check again under the same mapping lease used by native draws/dispatches.
+    owner->pending_ranges.clear();
+    struct Scope {
+        CommandRuntime& owner;
+        ~Scope() {
+            owner.recording_context = false;
+            if (!owner.completion)
+                owner.pending_ranges.clear();
+        }
+    } scope{*owner};
+    owner->recording_context = true;
+    auto lease = owner->acquire_memory(active_ranges);
+    if (!lease || image_mapping_count.load())
+        return false;
+    const auto current_dst = resources.Canonicalize(destination, size);
+    const auto current_src = fill ? current_dst : resources.Canonicalize(source, size);
+    if (!current_src.physical || !current_dst.physical ||
+        current_src.address != src_backing.address || current_dst.address != dst_backing.address)
+        return false;
+    const auto resident = image_owner ? ResourceCache::PresentationWrite{}
+                                      : owner->resources.FindPresentationWrite(source, size, size);
+    auto* source_image = image_owner ? owner->images.FindDmaImage(source, size, true) : nullptr;
+    if ((!source_image && !resident.buffer) || resident.conflicting_write)
+        return false;
+    auto* destination_image =
+        image_at_destination ? owner->images.FindDmaImage(destination, size, true) : nullptr;
+    if (image_at_destination && !destination_image)
+        return false;
+    // An exact full overwrite may promote an already cached clean texture.
+    // This is optional: if unusable, keep the preexisting raw destination path.
+    if (!fill && !destination_owner) {
+        const bool allow_micro =
+            resident.buffer || (source_image && source_image->info.props.is_tiled);
+        destination_image = owner->images.FindDmaImage(destination, size, allow_micro, true);
+    }
+    if (source_image && destination_image) {
+        const auto& from = source_image->info;
+        const auto& to = destination_image->info;
+        // Both selections proved each mip/slice to be tight. Equal geometry and
+        // tile modes therefore also prove equal guest byte order.
+        if (source_image->Native() == destination_image->Native() ||
+            from.pixel_format != to.pixel_format || from.num_bits != to.num_bits ||
+            from.type != to.type || from.size != to.size ||
+            from.resources.levels != to.resources.levels ||
+            from.resources.layers != to.resources.layers || from.tile_mode != to.tile_mode ||
+            from.array_mode != to.array_mode ||
+            source_image->Native()->GetDesc().Format !=
+                destination_image->Native()->GetDesc().Format) {
+            if (image_at_destination)
+                return false;
+            destination_image = nullptr;
+        }
+    }
+
+    const auto destination_range = std::span{ranges}.last(1);
+    owner->resources.BeginBatch();
+    ResourceCache::View output{};
+    ResourceCache::PresentationWrite resident_output{};
+    Microsoft::WRL::ComPtr<ID3D12Resource> copy_scratch;
+    const auto allocate_scratch = [&](u64 bytes) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = bytes;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        return SUCCEEDED(device.Device()->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&copy_scratch)));
+    };
+    const auto prepare_image_scratch = [&](const ImageCache::Image& image, u64 offset) {
+        const auto bytes = owner->images.DmaImageScratchSize(image, offset);
+        return bytes && (!*bytes || allocate_scratch(*bytes));
+    };
+    std::vector<TilingEntry> detile_entries;
+    std::vector<TilingEntry> retile_entries;
+    if (destination_image && !source_image) {
+        bool prepared{};
+        if (destination_image->info.props.is_tiled) {
+            detile_entries = owner->images.PrepareDmaDetile(
+                *destination_image, resident.buffer->native.Get(), resident.offset);
+            prepared = !detile_entries.empty();
+        } else {
+            prepared = prepare_image_scratch(*destination_image, resident.offset);
+        }
+        if (!prepared) {
+            if (image_at_destination)
+                return false;
+            copy_scratch.Reset();
+            destination_image = nullptr;
+        }
+    }
+    const auto prepare_raw_output = [&](u64 offset) {
+        if (!source_image)
+            return true;
+        if (!source_image->info.props.is_tiled)
+            return prepare_image_scratch(*source_image, offset);
+        retile_entries = owner->images.PrepareDmaRetile(*source_image);
+        return !retile_entries.empty();
+    };
+    if (fill) {
+        if (resident.offset % sizeof(u32) || !owner->PrepareBufferFill())
+            return false;
+        owner->resources.InvalidateRawAlternates(ranges[1], *resident.buffer);
+    } else if (destination_image) {
+        // Replace the full guest range, preserving the image allocation while
+        // discarding old representations, including CPU-backed input views.
+        owner->images.InvalidateCpu(destination_range, false, destination_image);
+        owner->resources.InvalidateCpu(destination_range);
+        owner->inputs.InvalidateCpu(destination_range);
+    } else if (destination_owner) {
+        resident_output = owner->resources.FindPresentationWrite(destination, size, size);
+        if (!resident_output.buffer || resident_output.conflicting_write)
+            return false;
+        if (!prepare_raw_output(resident_output.offset))
+            return false;
+        if (resident.buffer &&
+            resident.buffer->native.Get() == resident_output.buffer->native.Get()) {
+            constexpr u32 max_copy_scratch = 2 * 1024 * 1024;
+            if (size > max_copy_scratch ||
+                (resident.offset < resident_output.offset + size &&
+                 resident_output.offset < resident.offset + size) ||
+                !allocate_scratch(size))
+                return false;
+        }
+        owner->resources.InvalidateRawAlternates(ranges[1], *resident_output.buffer);
+    } else {
+        // A newly prepared whole-buffer view starts at zero.
+        if (!prepare_raw_output(0))
+            return false;
+        output = owner->resources.PrepareCopyDestination(ranges[1], resident.buffer);
+        if (!output.buffer)
+            return false;
+    }
+
+    owner->write_ranges.assign(1, ranges[1]);
+    owner->context_order = ++next_order;
+    // DMA does not replace the last graphics/compute context for stream-out queries.
+    winrt::check_hresult(owner->allocator->Reset());
+    winrt::check_hresult(owner->commands->Reset(owner->allocator.Get(), nullptr));
+    RecordingGuard recording{*owner};
+    if (destination_image) {
+        if (!detile_entries.empty()) {
+            owner->resources.Barrier(*resident.buffer, owner->commands.Get(),
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            owner->images.RecordDmaDetile(*destination_image, detile_entries,
+                                          resident.buffer->native->GetGPUVirtualAddress() +
+                                              resident.offset,
+                                          owner->commands.Get());
+        } else {
+            if (resident.buffer)
+                owner->resources.Barrier(*resident.buffer, owner->commands.Get(),
+                                         D3D12_RESOURCE_STATE_COPY_SOURCE);
+            owner->images.RecordDmaImageCopy(
+                source_image, destination_image,
+                resident.buffer ? resident.buffer->native.Get() : nullptr, resident.offset,
+                owner->commands.Get(), copy_scratch.Get());
+        }
+        destination_image->written = true;
+    } else if (source_image) {
+        auto& buffer = *(resident_output.buffer ? resident_output.buffer : output.buffer);
+        const auto offset = resident_output.buffer ? resident_output.offset : output.offset;
+        owner->resources.Barrier(buffer, owner->commands.Get(), D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!retile_entries.empty())
+            owner->images.RecordDmaRetile(*source_image, retile_entries, buffer.native.Get(),
+                                          offset, owner->commands.Get());
+        else
+            owner->images.RecordDmaImageCopy(source_image, nullptr, buffer.native.Get(), offset,
+                                             owner->commands.Get(), copy_scratch.Get());
+        if (output.buffer)
+            owner->resources.MarkFullOverwrite(output);
+    } else if (fill) {
+        owner->RecordBufferFill(resident, size, *fill);
+    } else if (resident_output.buffer) {
+        owner->resources.RecordCopyRange(resident, resident_output, size, owner->commands.Get(),
+                                         copy_scratch.Get());
+    } else {
+        owner->resources.RecordFullCopy(resident, output, owner->commands.Get());
+    }
+    owner->resources.PrepareDownload(owner->commands.Get());
+    winrt::check_hresult(owner->commands->Close());
+    images.InvalidateCpu(destination_range);
+    inputs.InvalidateCpu(destination_range);
+    // Publish the GPU owner before releasing the range lease. CPU readers or a
+    // different recording context will use the usual fenced writeback path.
+    UpdateImageWatches();
+    if (copy_scratch) {
+        struct TransferLease {
+            std::shared_ptr<void> mapping;
+            Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
+        };
+        lease = std::make_shared<TransferLease>(
+            TransferLease{std::move(lease), std::move(copy_scratch)});
+    }
+    // CPU-range invalidation at completion is for raw writers. An image writer
+    // retains its cached image and is already advertised by the image watches.
+    std::vector<ResourceCache::Range> raw_writes;
+    if (!destination_image)
+        raw_writes.push_back(ranges[1]);
+    owner->FinishRecording(std::move(lease), nullptr, std::move(raw_writes), nullptr, true);
+    recording.completed = true;
+    return true;
 }
 void CommandRuntime::CopyDepthStencil(const VideoCore::ImageInfo& source,
                                       const VideoCore::ImageInfo& destination, u32 base_layer,
@@ -1752,9 +2206,27 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     if (!selected_layers)
         throw std::runtime_error("Invalid D3D12 color resolve layer selection");
     const u32 resolved_layers = *selected_layers;
-    if (!source.size.width || !source.size.height || source.size.width > destination.size.width ||
-        source.size.height > destination.size.height)
+    const bool staged_copy = !fmask && CanStageColorByteCopy(source, destination);
+    if (!source.size.width || !source.size.height ||
+        (!staged_copy && (source.size.width > destination.size.width ||
+                          source.size.height > destination.size.height)))
         throw std::runtime_error("D3D12 color resolve region exceeds the destination");
+    const bool same_format = source.pixel_format == destination.pixel_format;
+    const bool block_copy = source.props.is_block || destination.props.is_block;
+    if (source.props.is_depth || destination.props.is_depth || source.props.is_volume ||
+        destination.props.is_volume || destination.num_samples != 1 ||
+        (!staged_copy && (source.props.is_block != destination.props.is_block ||
+                          !MatchesColorEncoding(source, destination))) ||
+        (!same_format && (source.num_samples != 1 || fmask)) ||
+        (block_copy && (source.num_samples != 1 || fmask ||
+                        (!staged_copy &&
+                         (source.size.width != destination.size.width ||
+                          source.size.height != destination.size.height) &&
+                         ((source.size.width | source.size.height) & 3u)))))
+        throw std::runtime_error("Incompatible D3D12 color copy or resolve layouts");
+    if (!same_format && resources.Aliases(source.guest_address, source.guest_size,
+                                          destination.guest_address, destination.guest_size))
+        throw std::runtime_error("D3D12 color copy between formats requires disjoint backing");
     const u32 common_layers = std::min(source.resources.layers - source_layer,
                                        destination.resources.layers - destination_layer);
     if (layers > common_layers)
@@ -1762,7 +2234,10 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     // Materialize equally sized native ranges even when the guest color views start at
     // different slices or have different allocation sizes. Keep guest indices for FMASK.
     MaintainMemory();
-    const auto metadata = fmask ? std::optional{FmaskResolveLayout(*fmask, source)} : std::nullopt;
+    const auto metadata =
+        fmask ? std::optional{FmaskResolveLayout(*fmask, source, true)} : std::nullopt;
+    const u32 coverage_samples =
+        metadata ? 1u << fmask->attrib.num_samples_log2 : source.num_samples;
     if (metadata && metadata->guest_address != fmask->FmaskAddress())
         throw std::runtime_error("D3D12 FMASK resolve requires an unambiguous metadata address");
     const ResourceCache::Range metadata_range{metadata ? metadata->guest_address : 0,
@@ -1826,8 +2301,11 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
                           std::ranges::none_of(coordinator->contexts, [&](const auto& peer) {
                               return peer.get() != this && has_external_source(*peer);
                           })))) {
-        resident_input = images.FindResolveSource(source, source_layer, resolved_layers,
-                                                  destination.resources.levels);
+        const bool partial_destination = source.size.width != destination.size.width ||
+                                         source.size.height != destination.size.height;
+        resident_input =
+            images.FindResolveSource(source, source_layer, resolved_layers,
+                                     partial_destination && !staged_copy, fmask != nullptr);
     }
     SynchronizeImages(resident_input ? color_ranges.subspan(1) : color_ranges, true);
     SynchronizeBuffers(color_ranges, true);
@@ -1838,27 +2316,47 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     const auto memory_access = acquire_memory ? acquire_memory(active_ranges) : nullptr;
     if (has_cmask && !memory_access)
         throw std::runtime_error("D3D12 FMASK resolve requires stable CMASK and FMASK mappings");
+    // A byte copy does not need an RTV for non-renderable formats. Retain
+    // RT-capable allocations for normal color targets and shader resolves.
+    const auto color_flags = [&](DXGI_FORMAT format) {
+        if (source.num_samples > 1)
+            return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (BcBlockBytes(format))
+            return D3D12_RESOURCE_FLAG_NONE;
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
+        return SUCCEEDED(device.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,
+                                                              &support, sizeof(support))) &&
+                       (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)
+                   ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                   : D3D12_RESOURCE_FLAG_NONE;
+    };
+    const auto src_format = ConvertImageFormat(source.pixel_format);
+    const auto dst_format = ConvertImageFormat(destination.pixel_format);
     auto& input = resident_input ? *resident_input
-                                 : images.GetImage(source, ConvertImageFormat(source.pixel_format),
-                                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                 : images.GetImage(source, src_format, color_flags(src_format),
                                                    source_layer, resolved_layers);
     const u32 first_source_layer = source_layer - input.base_layer;
-    auto& output = images.GetImage(destination, ConvertImageFormat(destination.pixel_format),
-                                   D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, destination_layer,
-                                   resolved_layers);
+    auto& output = images.GetImage(destination, dst_format, color_flags(dst_format),
+                                   destination_layer, resolved_layers);
     if (metadata) {
         if (source_layer > metadata->resources.layers ||
             resolved_layers > metadata->resources.layers - source_layer)
-            throw std::runtime_error("D3D12 FMASK resolve layers exceed guest metadata");
+            throw std::runtime_error("D3D12 FMASK resolve resolved_layers exceed guest metadata");
     }
     D3D12Resource fmask_upload;
     if (metadata) {
         const u32 width = source.size.width, height = source.size.height;
         const u64 entries = u64(width) * height * resolved_layers;
-        if (entries > (64ULL * 1024 * 1024) / sizeof(u32))
-            throw std::runtime_error("D3D12 FMASK resolve upload exceeds budget");
-        const u32 coverage_samples = source.num_samples;
         const u32 fragment_count = source.num_samples;
+        const u32 words = coverage_samples > 8 ? 2u : 1u;
+        // Even the one-fragment copy validates the map before ignoring it.
+        if (entries > (64ULL * 1024 * 1024) / (sizeof(u32) * words))
+            throw std::runtime_error("D3D12 FMASK resolve exceeds the map processing budget");
+        const bool eqaa = coverage_samples != fragment_count;
+        const auto encoding = GetFmaskResolveEncoding(fmask->attrib.num_samples_log2,
+                                                      fmask->attrib.num_fragments_log2);
+        if (!encoding)
+            throw std::runtime_error("Unsupported D3D12 FMASK resolve encoding");
         const u32 tiles_x = (width + 7) / 8, tiles_y = (height + 7) / 8;
         std::vector<u8> zero_tiles;
         bool needs_explicit_maps = true;
@@ -1880,7 +2378,7 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
             for (u32 layer = 0; layer < resolved_layers; ++layer) {
                 const auto slice =
                     std::span{cmask}.subspan(u64(source_layer + layer) * slice_bytes, slice_bytes);
-                if (std::ranges::all_of(slice, [explicit_code](u8 value) {
+                if (!eqaa && std::ranges::all_of(slice, [explicit_code](u8 value) {
                         return value == (explicit_code | (explicit_code << 4));
                     })) {
                     needs_explicit_maps = true;
@@ -1909,7 +2407,7 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
                         const u32 code = (cmask.at(byte) >> shift) & 15;
                         if (code == CmaskColorWithZeroFmask)
                             zero_tiles[tile_index(layer, x, y)] = 1;
-                        else if (code == explicit_code)
+                        else if (!eqaa && code == explicit_code)
                             needs_explicit_maps = true;
                         else
                             throw std::runtime_error("D3D12 resolve found unsupported CMASK state");
@@ -1923,18 +2421,29 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
             read(metadata_range.address, tiled);
             VideoCore::ConvertTiling(tiled, linear, *metadata, false);
         }
-        const u32 sample_bits = coverage_samples == 8 ? 4 : coverage_samples == 4 ? 2 : 1;
+        const u32 sample_bits = encoding->bits_per_sample;
         const auto& mip = metadata->mips_layout[0];
         const u32 metadata_bytes_per_pixel = metadata->num_bits / 8;
-        if (metadata_bytes_per_pixel != 1 && metadata_bytes_per_pixel != 4)
+        if (metadata_bytes_per_pixel != 1 && metadata_bytes_per_pixel != 2 &&
+            metadata_bytes_per_pixel != 4 && metadata_bytes_per_pixel != 8)
             throw std::runtime_error("Unsupported D3D12 FMASK metadata element size");
+        if (sample_bits * coverage_samples > metadata_bytes_per_pixel * 8)
+            throw std::runtime_error("D3D12 FMASK sample map exceeds its element");
         std::vector<u32> maps;
-        maps.reserve(entries);
+        if (fragment_count > 1)
+            maps.reserve(entries * words);
+        const auto append_map = [&](u64 map) {
+            if (fragment_count == 1)
+                return;
+            maps.push_back(u32(map));
+            if (words == 2)
+                maps.push_back(u32(map >> 32));
+        };
         for (u32 layer = 0; layer < resolved_layers; ++layer)
             for (u32 y = 0; y < height; ++y)
                 for (u32 x = 0; x < width; ++x) {
                     if (!zero_tiles.empty() && zero_tiles[tile_index(layer, x, y)]) {
-                        maps.push_back(0);
+                        append_map(0);
                         continue;
                     }
                     const u64 metadata_layer = u64(source_layer) + layer;
@@ -1942,27 +2451,31 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
                     const u64 offset = pixel * metadata_bytes_per_pixel;
                     if (offset > linear.size() || metadata_bytes_per_pixel > linear.size() - offset)
                         throw std::runtime_error("D3D12 FMASK sample map exceeds guest metadata");
-                    u32 raw{};
+                    u64 raw{};
                     std::memcpy(&raw, linear.data() + offset, metadata_bytes_per_pixel);
-                    u32 map{};
+                    u64 map{};
                     for (u32 sample = 0; sample < coverage_samples; ++sample) {
                         const u32 fragment =
-                            (raw >> (sample * sample_bits)) & ((1u << sample_bits) - 1);
+                            u32((raw >> (sample * sample_bits)) & ((1u << sample_bits) - 1));
                         if (fragment >= fragment_count)
                             throw std::runtime_error(
-                                "D3D12 FMASK resolve found an invalid fragment");
-                        map |= fragment << (sample * 4);
+                                "D3D12 FMASK resolve found an undefined or invalid fragment");
+                        map |= u64(fragment) << (sample * 4);
                     }
-                    maps.push_back(map);
+                    append_map(map);
                 }
-        const u64 bytes = maps.size() * sizeof(u32);
-        fmask_upload = transfer_pool->Acquire(bytes, D3D12_HEAP_TYPE_UPLOAD);
-        void* mapped{};
-        const D3D12_RANGE empty{};
-        winrt::check_hresult(fmask_upload->Map(0, &empty, &mapped));
-        std::memcpy(mapped, maps.data(), bytes);
-        const D3D12_RANGE written{0, SIZE_T(bytes)};
-        fmask_upload->Unmap(0, &written);
+        // With one stored fragment a validated map can only select zero.
+        // The ordinary single-sample copy already produces that result.
+        if (!maps.empty()) {
+            const u64 bytes = maps.size() * sizeof(u32);
+            fmask_upload = transfer_pool->Acquire(bytes, D3D12_HEAP_TYPE_UPLOAD);
+            void* mapped{};
+            const D3D12_RANGE empty{};
+            winrt::check_hresult(fmask_upload->Map(0, &empty, &mapped));
+            std::memcpy(mapped, maps.data(), bytes);
+            const D3D12_RANGE written{0, SIZE_T(bytes)};
+            fmask_upload->Unmap(0, &written);
+        }
     }
     winrt::check_hresult(allocator->Reset());
     winrt::check_hresult(commands->Reset(allocator.Get(), nullptr));
@@ -1971,12 +2484,14 @@ void CommandRuntime::Resolve(const VideoCore::ImageInfo& source,
     auto* fmask_resource = fmask_upload.Get();
     if (fmask_resource)
         input_resources.push_back(std::move(fmask_upload));
-    images.Resolve(input, output, commands.Get(), first_source_layer, fmask_resource);
+    images.Resolve(input, output, commands.Get(), first_source_layer, fmask_resource,
+                   coverage_samples, color_copy_scratch);
     images.PrepareDownloads(commands.Get());
     EndGpuTiming();
     winrt::check_hresult(commands->Close());
     ProfileSample(runtime_profile, "runtime_submit_wait", 128,
                   [&] { device.Wait(SubmitCommands()); });
+    color_copy_scratch.Reset();
     CompleteImages();
     recording.completed = true;
 }

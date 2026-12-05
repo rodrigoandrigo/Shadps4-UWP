@@ -48,6 +48,7 @@ class ResourceCache final : public VideoCore::GpuMemorySink {
         };
         std::vector<WriteTarget> targets;
         std::vector<WriteTarget> sources;
+        mutable std::vector<WriteTarget> unique_sources;
         std::vector<std::pair<VAddr, u64>> backing_layout;
         std::vector<u8> host_data;
     };
@@ -106,8 +107,20 @@ class ResourceCache final : public VideoCore::GpuMemorySink {
     // copy_size is the required contiguous prefix of the requested guest range.
     // Zero asks for conflict detection only.
     PresentationWrite FindPresentationWrite(VAddr address, u64 size, u64 copy_size);
+    // A full overwrite can establish a new GPU owner without uploading stale guest bytes.
+    View PrepareCopyDestination(const Range& range, Buffer* source);
+    void MarkFullOverwrite(const View& destination);
+    // The caller has proved that preserve is the only possible GPU writer in this range.
+    void InvalidateRawAlternates(const Range& range, const Buffer& preserve);
+    // Source and destination spans have been resolved under a mapping lease.
+    // A same-resource copy needs a distinct scratch in COPY_DEST state.
+    void RecordCopyRange(const PresentationWrite& source, const PresentationWrite& destination,
+                         u64 size, ID3D12GraphicsCommandList* commands,
+                         ID3D12Resource* scratch = nullptr);
+    void RecordFullCopy(const PresentationWrite& source, const View& destination,
+                        ID3D12GraphicsCommandList* commands);
     bool RequestDownloads(std::span<const Range> ranges, bool all = false);
-    void InvalidateCpu(std::span<const Range> ranges, bool all = false);
+    bool InvalidateCpu(std::span<const Range> ranges, bool all = false);
     bool CopyResident(VAddr address, u64 size, Buffer& destination, u64 offset,
                       ID3D12GraphicsCommandList* commands);
     void InvalidateMappings();
@@ -149,6 +162,10 @@ class ResourceCache final : public VideoCore::GpuMemorySink {
     Overlaps overlaps;
     ResolveBacking resolve_backing;
     std::map<std::tuple<bool, bool, VAddr, u64>, std::unique_ptr<Buffer>> buffers;
+    std::map<std::vector<std::pair<VAddr, u64>>, std::vector<View>> cached_views;
+    u64 view_generation{};
+    mutable std::map<std::tuple<VAddr, u64, VAddr, u64>, bool> alias_results;
+    mutable u64 alias_generation{};
     mutable std::mutex invalidation_mutex;
     u64 mapping_generation{};
     std::vector<Invalidation> invalidations;

@@ -23,9 +23,10 @@ constexpr bool IsWriteOnlyTypedStoreCandidate(bool format_supported, bool is_dep
            !operations.feedback && !operations.atomic;
 }
 
-constexpr bool RequiresSharedR16StoreFallback(bool is_r16, bool format_supported, bool is_depth,
-                                              bool single_sample, Operations operations) noexcept {
-    return is_r16 && single_sample && !is_depth && operations.store && !format_supported;
+constexpr bool RequiresSharedR16StoreFallback(bool is_r16, bool write_only_native_candidate,
+                                              bool is_depth, bool single_sample,
+                                              Operations operations) noexcept {
+    return is_r16 && single_sample && !is_depth && operations.store && !write_only_native_candidate;
 }
 
 constexpr bool SupportsTypedUav(TypedUavSupport support, bool require_load,

@@ -41,6 +41,8 @@ struct CompiledShader {
     Shader::Backend::Bindings end_bindings;
     std::shared_ptr<const ShaderBinary> binary;
     std::map<u32, std::vector<u32>> image_address_tables{};
+    // Indexed by the retained image handles after shared-storage lowering.
+    std::vector<u8> write_only_typed_images{};
 };
 struct TessellationLink {
     void ValidateNativeTopology() const;
@@ -62,13 +64,20 @@ struct PreparedShader {
 };
 class ShaderCache {
   public:
-    enum class RectangleMode { Fill, Wireframe, Points, QuadFill, QuadStripFill };
-    struct StageOutput {
-        std::string semantic;
-        u32 index, components;
-        u8 component_mask;
-        bool integer, signed_integer;
-    };
+      enum class RectangleMode {
+          Fill,
+          Wireframe,
+          Points,
+          QuadFill,
+          QuadStripFill,
+          QuadStripWindows
+      };
+      struct StageOutput {
+          std::string semantic;
+          u32 index, components;
+          u8 component_mask;
+          bool integer, signed_integer;
+      };
     std::vector<StageOutput> StageOutputs(const ShaderBinary& binary);
     std::string OutputInterface(const ShaderBinary& binary);
     std::string GeometryReplayInterface(const ShaderBinary& binary);

@@ -95,6 +95,26 @@ três invocações, ambos os marcadores preservados e o quadrado verde.
 vértices antes do draw. O fetch shader usa outro mapeamento virtual para a
 mesma tabela. A saída esperada é o quadrado verde e stride 16 após a fence.
 
+`COHERENT_LONG_FETCH` repete esse caso com 64 e 128 instruções de espera
+antes do retorno do fetch shader. Exercita a leitura além da janela inicial
+de código sem perder a coerência do descritor escrito pela GPU. Espera o
+mesmo quadrado verde e stride 16. O código foi preparado para OpenOrbis;
+a execução em hardware PS4 continua pendente.
+
+`READONLY_BUFFER_MUTATIONS` reutiliza o compute shader de cópia por quatro
+submissões. A CPU alterna e reescreve duas palavras pelo alias antes de cada
+submissão; o shader lê um buffer de 16 bytes e grava o valor observado em
+outro buffer. Após cada fence, espera `12345678`, `23456789`, `3456789a` e
+`456789ab`, respectivamente. Esse caso observa atualização de dados e de
+endereço sem trocar o código do shader. A execução no PS4 está pendente.
+
+`READONLY_BUFFER_WRITABLE_ALIAS` grava `6f654321` por um descritor e lê
+o mesmo backing por outro descritor e outro endereço virtual no mesmo
+dispatch, após `s_waitcnt`. A leitura é copiada para um terceiro buffer.
+Espera `6f654321` tanto no backing compartilhado quanto no terceiro buffer;
+o descritor usado somente para leitura deve observar a escrita do alias.
+A execução no PS4 está pendente.
+
 `FMASK_READ` lê mapas 4× e 8× por um alias virtual em um dispatch. Os
 valores de armazenamento são `4e` e `01234567`. A saída esperada é
 `00001032` e `01234567`, respectivamente, com um nibble por amostra.

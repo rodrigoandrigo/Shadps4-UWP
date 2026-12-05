@@ -6,6 +6,8 @@ param(
     [string]$RuntimeDirectory = '',
     [string]$TextInputValue = '',
     [switch]$Capture,
+    [switch]$NoProfile,
+    [ValidateRange(1, 240)][double]$TargetFps = 60,
     [string]$UpdatePackage = ''
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +26,12 @@ foreach ($name in @('PATH', 'GAME_PROFILE', 'GAME_SYNTH_PAD', 'GAME_SYNTH_PAD_FI
     $original[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
 try {
+    $sourceRuntimeDirectory = $RuntimeDirectory
+    $RuntimeDirectory = Join-Path $run 'runtime'
+    New-Item -ItemType Directory -Path $RuntimeDirectory -Force | Out-Null
+    foreach ($name in @('shadPS4.dll', 'dxcompiler.dll', 'dxil.dll', 'SDL3.dll')) {
+        Copy-Item -LiteralPath (Join-Path $sourceRuntimeDirectory $name) -Destination $RuntimeDirectory
+    }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
@@ -34,7 +42,11 @@ try {
     if ($LASTEXITCODE) { throw "Compilation failed: $run\compile.log" }
     $framework = Get-AppxPackage -Name Microsoft.VCLibs.140.00 | Where-Object Architecture -eq X64 | Select-Object -First 1
     $env:PATH = "$RuntimeDirectory;$($framework.InstallLocation);$env:PATH"
-    $env:GAME_PROFILE = '1'
+    if ($NoProfile) {
+        Remove-Item Env:GAME_PROFILE -ErrorAction SilentlyContinue
+    } else {
+        $env:GAME_PROFILE = '1'
+    }
     [Environment]::SetEnvironmentVariable('GAME_UPDATE_PACKAGE', $UpdatePackage, 'Process')
     $env:GAME_SYNTH_PAD = $Schedule
     $inputFile = Join-Path $run 'input.txt'
@@ -66,8 +78,14 @@ try {
     [pscustomobject]@{
         Package = $Package; UpdatePackage = $UpdatePackage
         UserDirectory = $UserDirectory; DurationSeconds = $DurationSeconds
+        RuntimeSnapshot = $RuntimeDirectory
         Schedule = $Schedule; Timeout = $timeout; ExitCode = $code
         CaptureEnabled = [bool]$Capture
+        ProfilingRequested = !$NoProfile
+        ProfilingEnabled = [bool](Select-String -LiteralPath "$run\stderr.log" -SimpleMatch 'NATIVE_PROFILE' -Quiet)
+        TargetFps = $TargetFps
+        SamplesNearTargetFps = @($samples | Where-Object { $_.Fps -ge ($TargetFps - 1) -and $_.Fps -le ($TargetFps + 1) }).Count
+        MeanSampleFps = ($samples | Measure-Object -Property Fps -Average).Average
         UpdatePackageMounted = [bool](Select-String -LiteralPath "$run\stdout.log" -SimpleMatch 'UPDATE_PACKAGE_MOUNTED=1' -Quiet)
         DebuggerObserved = [bool](Select-String -LiteralPath "$run\stdout.log" -SimpleMatch 'DEBUGGER_OBSERVED=1' -Quiet)
         TextInputProvided = [bool]$TextInputValue

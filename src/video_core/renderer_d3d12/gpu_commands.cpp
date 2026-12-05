@@ -15,6 +15,7 @@ cbuffer Config : register(b0) {
     uint mode, number, input_offset, count_offset;
     uint stride, indexed, has_count, index_bytes;
     uint swap_mode, primitive, provoking, input_count;
+    uint first_command;
 };
 uint LoadIndex(uint i) {
     if (!index_bytes) return i;
@@ -54,10 +55,44 @@ void main(uint3 thread : SV_DispatchThreadID) {
         Arguments.Store3(12, groups);
         return;
     }
+    if (mode == 5) {
+        // Keep the original element width: native strip cuts depend on it.
+        // A DWORD owns both R16 elements, avoiding packed halfword races.
+        uint word = Input.Load(input_offset + i * 4);
+        if (swap_mode == 1 || swap_mode == 2)
+            word = ((word & 0x00ff00ffu) << 8) | ((word & 0xff00ff00u) >> 8);
+        if (swap_mode == 2 || swap_mode == 3) word = (word << 16) | (word >> 16);
+        Indices.Store(i * 4, word);
+        return;
+    }
+    if (mode == 6) {
+        // Remap only the requested guest cut value. A legitimate 0xffff
+        // remains an ordinary vertex index in the wider native R32 stream.
+        uint index = LoadIndex(i);
+        Indices.Store(i * 4, index == provoking ? 0xffffffffu : index);
+        return;
+    }
     if (mode == 0) {
         uint output = i * (indexed != 0 ? 28 : 24);
-        bool active = !has_count || i + input_count < Count.Load(count_offset);
+        bool active = !has_count || i + first_command < Count.Load(count_offset);
         uint4 value = active ? Input.Load4(input_offset + i * stride) : uint4(0,0,0,0);
+        // Bound each indexed draw without rewriting its starting index, even
+        // for strips where a cut's position must remain intact.
+        if (indexed != 0) value.x = min(value.x, input_count - min(value.z, input_count));
+        if (primitive == 16) {
+            // Every first index belongs to one of two overlapping streams.
+            uint groups = value.x >= 4u ? (value.x - 2u) / 2u : 0u;
+            uint even_groups = (input_count - 2u) / 2u;
+            value.z = groups ? (value.z / 2u + ((value.z & 1u) ? even_groups : 0u)) * 4u : 0u;
+            value.x = groups * 4u;
+        } else if (primitive == 17) {
+            // Remove an unmatched trailing vertex. No expanded IB or maximum
+            // vertex count is needed for nonindexed line-adjacency windows.
+            value.x = value.x >= 4u ? value.x & ~1u : 0u;
+        } else if (primitive != 0) {
+            // Only complete rectangle/quad groups reach the auxiliary GS.
+            value.x -= value.x % primitive;
+        }
         uint instance = indexed != 0 && active ? Input.Load(input_offset + i * stride + 16) : value.w;
         Arguments.Store2(output, uint2(indexed != 0 ? value.w : value.z, instance));
         Arguments.Store4(output + 8, value);
@@ -92,6 +127,14 @@ void main(uint3 thread : SV_DispatchThreadID) {
             source = group * 2 + (primitive == 14 ? (lane == 0 ? 2 : lane == 1 ? 0 : 4) :
                                                    (lane == 0 ? 0 : lane == 1 ? 4 : 2));
     }
+    // The auxiliary quad GS reads a line-adjacency group per guest quad.
+    if (primitive == 15) source = (i / 4) * 2 + (i % 4);
+    if (primitive == 16) {
+        uint even_groups = (input_count - 2u) / 2u;
+        uint quad = i / 4u;
+        uint start = quad < even_groups ? quad * 2u : (quad - even_groups) * 2u + 1u;
+        source = start + (i % 4u);
+    }
     if (provoking != 0) {
         if (primitive == 1 || primitive == 7 || primitive == 8) {
             uint other = i ^ 1u;
@@ -125,7 +168,7 @@ void GpuCommands::Initialize(D3D12DeviceContext& context, ShaderCache& shaders) 
     allocator.Initialize(context.Device(), 64ULL * 1024 * 1024);
     D3D12_ROOT_PARAMETER parameters[5]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants = {0, 0, 12};
+    parameters[0].Constants = {0, 0, 13};
     for (u32 index = 1; index < 5; ++index) {
         parameters[index].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
         parameters[index].Descriptor = {index - 1, 0};
@@ -181,8 +224,8 @@ void GpuCommands::Prepare(u32 commands, u32 elements) {
     resize(arguments, argument_capacity, u64(commands) * 28, argument_state);
     resize(indices, index_capacity, u64(elements) * 4, index_state);
 }
-void GpuCommands::Bind(ID3D12GraphicsCommandList *list, const std::array<u32, 12> &constants,
-                       const ResourceCache::View &input, const ResourceCache::View &count,
+void GpuCommands::Bind(ID3D12GraphicsCommandList* list, const std::array<u32, 13>& constants,
+                       const ResourceCache::View& input, const ResourceCache::View& count,
                        bool count_is_snapshot) {
     Transition(list, arguments, argument_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Transition(list, indices, index_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -204,24 +247,98 @@ void GpuCommands::Bind(ID3D12GraphicsCommandList *list, const std::array<u32, 12
     const auto groups = (constants[1] + 63) / 64;
     list->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
 }
-void GpuCommands::RecordArguments(ID3D12GraphicsCommandList *list, const Arguments &description,
-                                  const ResourceCache::View &input,
-                                  const ResourceCache::View &count, u32 first_command,
+void GpuCommands::RecordArguments(ID3D12GraphicsCommandList* list, const Arguments& description,
+                                  const ResourceCache::View& input,
+                                  const ResourceCache::View& count, u32 first_command,
                                   u32 command_count, bool count_is_snapshot) {
+    RecordArguments(list, description, input, count, 0, UINT32_MAX, nullptr, 0, 0, 0, first_command,
+                    command_count, count_is_snapshot);
+}
+void GpuCommands::RecordArguments(ID3D12GraphicsCommandList* list, const Arguments& description,
+                                  const ResourceCache::View& input,
+                                  const ResourceCache::View& count, u32 group_vertices,
+                                  u32 index_capacity, const ResourceCache::View* index_input,
+                                  u32 swap_mode, u32 index_bytes, u32 index_byte_prefix,
+                                  u32 first_command, u32 command_count, bool count_is_snapshot) {
+    if (command_count == UINT32_MAX)
+        command_count = description.count - std::min(first_command, description.count);
     if (first_command > description.count || command_count > description.count - first_command ||
         command_count > IndirectBatchPolicy::MaxCommands)
         throw std::runtime_error("Invalid D3D12 indirect draw batch");
     const u64 input_offset = input.offset + u64(first_command) * description.stride;
     if (input_offset > UINT32_MAX)
-        throw std::runtime_error("D3D12 indirect draw input offset exceeds shader range");
+        throw std::runtime_error("D3D12 indirect input offset exceeds shader range");
+    constexpr u32 quad_strip_streams = 16;
+    constexpr u32 quad_strip_windows = 17;
+    if (description.quad_strip) {
+        const u32 elements = IndirectQuadStripIndexCount(index_capacity);
+        if (!description.indexed || !index_input || !elements ||
+            (index_bytes != 2 && index_bytes != 4) ||
+            (index_byte_prefix && (index_byte_prefix != 2 || index_bytes != 2)) ||
+            u64(index_capacity) * index_bytes + index_byte_prefix > index_input->size)
+            throw std::runtime_error("Invalid D3D12 indirect QuadStrip stream");
+        // Logical index zero can be the upper halfword of the first DWORD.
+        // LoadIndex aligns each load after computing the byte in the view.
+        Bind(list,
+             {1, elements, u32(index_input->offset + index_byte_prefix), 0, index_capacity,
+              index_capacity, 0, index_bytes, swap_mode, quad_strip_streams, 0, index_capacity},
+             *index_input, {});
+    } else if (description.custom_restart16 != UINT32_MAX) {
+        if (!description.indexed || !index_input || index_bytes != 2)
+            throw std::runtime_error("Invalid D3D12 indirect custom restart stream");
+        BindCustomRestart16(list, *index_input, index_capacity, index_byte_prefix, swap_mode,
+                            description.custom_restart16);
+    } else if (index_input) {
+        BindPackedIndexSwap(list, *index_input, swap_mode);
+    }
     Bind(list,
          {0, command_count, u32(input_offset), count_is_snapshot ? 0u : u32(count.offset),
           description.stride, u32(description.indexed), u32(bool(description.count_address)), 0, 0,
-          0, 0, first_command},
+          description.quad_strip           ? quad_strip_streams
+          : description.quad_strip_windows ? quad_strip_windows
+                                           : group_vertices,
+          0, index_capacity, first_command},
          input, count, count_is_snapshot);
     Transition(list, arguments, argument_state, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    if (index_input)
+        Transition(list, indices, index_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
 }
-void GpuCommands::CaptureCount(ID3D12GraphicsCommandList *list, ID3D12Resource *source,
+void GpuCommands::BindCustomRestart16(ID3D12GraphicsCommandList* list,
+                                      const ResourceCache::View& input, u32 count,
+                                      u32 input_byte_prefix, u32 swap_mode, u32 marker) {
+    const bool crosses_halfwords = IndexSwapCrossesHalfwords(AmdGpu::IndexSwapMode(swap_mode));
+    const u64 required_bytes = (u64(count) * 2 + input_byte_prefix + 3u) & ~u64{3};
+    if (!input.buffer || !count || count > 4 * 1024 * 1024 || marker >= UINT16_MAX ||
+        swap_mode > u32(AmdGpu::IndexSwapMode::SwapWord) ||
+        (input_byte_prefix != 0 && input_byte_prefix != 2) ||
+        (crosses_halfwords && input_byte_prefix) || (input.offset & 3) || input.size > UINT32_MAX ||
+        input.offset > UINT32_MAX - input.size || input.size != required_bytes)
+        throw std::runtime_error("Invalid D3D12 custom R16 restart stream");
+    // LoadIndex bounds the logical index separately from the byte permutation.
+    // A cross-halfword swap may read a non-drawn halfword in the final DWORD.
+    const u32 readable_halfwords = crosses_halfwords ? u32(input.size / 2) : count;
+    Bind(list,
+         {6, count, u32(input.offset + input_byte_prefix), 0, count, readable_halfwords, 0, 2,
+          swap_mode, 0, marker, 0},
+         input, {});
+}
+void GpuCommands::RecordCustomRestart16(ID3D12GraphicsCommandList* list,
+                                        const ResourceCache::View& input, u32 count,
+                                        u32 input_byte_prefix, u32 swap_mode, u32 marker) {
+    BindCustomRestart16(list, input, count, input_byte_prefix, swap_mode, marker);
+    Transition(list, indices, index_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+}
+void GpuCommands::BindPackedIndexSwap(ID3D12GraphicsCommandList* list,
+                                      const ResourceCache::View& input, u32 swap_mode) {
+    Bind(list, {5, u32(input.size / 4), u32(input.offset), 0, 0, 0, 0, 0, swap_mode, 0, 0, 0},
+         input, {});
+}
+void GpuCommands::RecordPackedIndexSwap(ID3D12GraphicsCommandList* list,
+                                        const ResourceCache::View& input, u32 swap_mode) {
+    BindPackedIndexSwap(list, input, swap_mode);
+    Transition(list, indices, index_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+}
+void GpuCommands::CaptureCount(ID3D12GraphicsCommandList* list, ID3D12Resource* source,
                                u64 source_offset) {
     if (!source || (source_offset & 3))
         throw std::runtime_error("Invalid D3D12 indirect count source");
@@ -391,7 +508,7 @@ D3D12_STREAM_OUTPUT_BUFFER_VIEW GpuCommands::BeginGeometry(ID3D12GraphicsCommand
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(pipeline.Get());
-    const std::array<u32, 12> constants{3, 1};
+    const std::array<u32, 13> constants{3, 1};
     list->SetComputeRoot32BitConstants(0, constants.size(), constants.data(), 0);
     list->SetComputeRootUnorderedAccessView(1, geometry_counter->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(2, geometry_counter->GetGPUVirtualAddress());
@@ -419,7 +536,7 @@ void GpuCommands::EndGeometry(ID3D12GraphicsCommandList* list, u32 stride, u32 b
                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     list->SetComputeRootSignature(root.Get());
     list->SetPipelineState(pipeline.Get());
-    const std::array<u32, 12> constants{4, batches, 0, 0, stride, 0, 0, 0, 0, primitive_vertices};
+    const std::array<u32, 13> constants{4, batches, 0, 0, stride, 0, 0, 0, 0, primitive_vertices};
     list->SetComputeRoot32BitConstants(0, constants.size(), constants.data(), 0);
     list->SetComputeRootUnorderedAccessView(1, geometry_counter->GetGPUVirtualAddress());
     list->SetComputeRootUnorderedAccessView(2, geometry_counter->GetGPUVirtualAddress());

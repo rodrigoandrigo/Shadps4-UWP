@@ -213,39 +213,62 @@ bool MemoryManager::NeedsGpuSynchronization(VAddr address, u64 size, bool write)
 void MemoryManager::SetGpuImageWatches(std::span<const GpuImageWatch> ranges) {
     GuestCopyScope scope{this};
     std::unique_lock lock{gpu_access_mutex};
+    const bool same_layout =
+        gpu_image_watch_generation == vma_generation &&
+        std::ranges::equal(ranges, gpu_image_watches, [](const auto& left, const auto& right) {
+            return left.address == right.address && left.size == right.size;
+        });
+    if (same_layout &&
+        std::ranges::equal(ranges, gpu_image_watches, [](const auto& left, const auto& right) {
+            return left.dirty == right.dirty;
+        }))
+        return;
     std::vector<GpuImageProtectedRange> next;
-    for (const auto& watch : ranges) {
-        if (!watch.address || !watch.size || watch.address > UINT64_MAX - watch.size)
-            continue;
-        std::vector<BackingSpan> spans((watch.size + 4095) / 4096 + 1);
-        const auto count =
-            ResolveBackingSpans(watch.address, watch.size, spans.data(), spans.size(), false);
-        u64 total{};
-        for (u32 i = 0; i < count; ++i) {
-            const auto physical =
-                reinterpret_cast<VAddr>(spans[i].ptr) - reinterpret_cast<VAddr>(impl.BackingBase());
-            const auto begin = Common::AlignDown(physical, u64{4096});
-            const auto end = Common::AlignUp(physical + spans[i].size, u64{4096});
-            total += spans[i].size;
-            for (const auto& [base, vma] : vma_map) {
-                if (!HasPhysicalBacking(vma))
-                    continue;
-                const auto permissions = MemoryPermission(u32(vma.prot) & 7);
-                if (permissions == MemoryPermission::None)
-                    continue;
-                for (const auto& [offset, area] : vma.phys_areas) {
-                    const auto first = std::max(begin, area.base);
-                    const auto last = std::min(end, area.base + area.size);
-                    if (first < last)
-                        next.push_back(
-                            {{base + offset + first - area.base, last - first, permissions},
-                             watch.dirty});
+    if (same_layout) {
+        next = gpu_image_ranges;
+        for (u32 index = 0; index < next.size(); ++index)
+            next[index].dirty = ranges[gpu_image_watch_indices[index]].dirty;
+    } else {
+        std::vector<u32> indices;
+        for (u32 index = 0; index < ranges.size(); ++index) {
+            const auto& watch = ranges[index];
+            if (!watch.address || !watch.size || watch.address > UINT64_MAX - watch.size)
+                continue;
+            std::vector<BackingSpan> spans((watch.size + 4095) / 4096 + 1);
+            const auto count =
+                ResolveBackingSpans(watch.address, watch.size, spans.data(), spans.size(), false);
+            u64 total{};
+            for (u32 i = 0; i < count; ++i) {
+                const auto physical = reinterpret_cast<VAddr>(spans[i].ptr) -
+                                      reinterpret_cast<VAddr>(impl.BackingBase());
+                const auto begin = Common::AlignDown(physical, u64{4096});
+                const auto end = Common::AlignUp(physical + spans[i].size, u64{4096});
+                total += spans[i].size;
+                for (const auto& [base, vma] : vma_map) {
+                    if (!HasPhysicalBacking(vma))
+                        continue;
+                    const auto permissions = MemoryPermission(u32(vma.prot) & 7);
+                    if (permissions == MemoryPermission::None)
+                        continue;
+                    for (const auto& [offset, area] : vma.phys_areas) {
+                        const auto first = std::max(begin, area.base);
+                        const auto last = std::min(end, area.base + area.size);
+                        if (first < last) {
+                            next.push_back(
+                                {{base + offset + first - area.base, last - first, permissions},
+                                 watch.dirty});
+                            indices.push_back(index);
+                        }
+                    }
                 }
             }
+            if (!count || total != watch.size)
+                throw std::runtime_error("Persistent GPU image requires stable mapped backing");
         }
-        if (!count || total != watch.size)
-            throw std::runtime_error("Persistent GPU image requires stable mapped backing");
+        gpu_image_watch_indices = std::move(indices);
     }
+    gpu_image_watches.assign(ranges.begin(), ranges.end());
+    gpu_image_watch_generation = vma_generation;
     if (std::ranges::equal(next, gpu_image_ranges, [](const auto& left, const auto& right) {
             return left.range.address == right.range.address &&
                    left.range.size == right.range.size &&

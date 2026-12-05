@@ -167,12 +167,21 @@ void MemoryManager::CopySparseMemory(VAddr virtual_addr, u8* dest, u64 size) {
     while (size) {
         const u64 page = virtual_addr >> GUEST_PAGE_BITS;
         const u64 offset_in_page = virtual_addr % GUEST_PAGE_SIZE;
-        const u64 copy_size = std::min<u64>(GUEST_PAGE_SIZE - offset_in_page, size);
-        if (auto* entry = backing_pages.find(page); entry && *entry) {
+        u64 copy_size = std::min<u64>(GUEST_PAGE_SIZE - offset_in_page, size);
+        const auto* entry = backing_pages.find(page);
+        const auto* source = entry && *entry ? *entry + offset_in_page : nullptr;
+        while (copy_size < size) {
+            const auto* next = backing_pages.find((virtual_addr + copy_size) >> GUEST_PAGE_BITS);
+            const auto* next_source = next ? *next : nullptr;
+            if (source ? next_source != source + copy_size : next_source != nullptr)
+                break;
+            copy_size += std::min<u64>(GUEST_PAGE_SIZE, size - copy_size);
+        }
+        if (source) {
 #ifdef SHADPS4_UWP
-            if (!AddressSpace::CopyBacking(dest, *entry + offset_in_page, copy_size))
+            if (!AddressSpace::CopyBacking(dest, source, copy_size))
 #endif
-                std::memcpy(dest, *entry + offset_in_page, copy_size);
+                std::memcpy(dest, source, copy_size);
         } else {
             std::memset(dest, 0, copy_size);
         }

@@ -422,6 +422,9 @@ private:
     };
     void ApplyGpuImageProtection(std::span<const GpuImageProtectedRange> previous, bool release);
     std::vector<GpuImageProtectedRange> gpu_image_ranges;
+    std::vector<GpuImageWatch> gpu_image_watches;
+    std::vector<u32> gpu_image_watch_indices;
+    u64 gpu_image_watch_generation{};
     std::atomic<bool> gpu_image_tracking{};
     u64 gpu_access_epoch{};
     VMAHandle FindVMA(VAddr target) {

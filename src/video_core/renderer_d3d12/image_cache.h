@@ -2,10 +2,11 @@
 
 #include "video_core/renderer_d3d12/transfer_pool.h"
 
-#include "video_core/amdgpu/resource.h"
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
+#include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_d3d12/descriptor_limits.h"
 #include "video_core/renderer_d3d12/msaa_transfer.h"
 #include "video_core/renderer_d3d12/resource_cache.h"
@@ -82,11 +83,30 @@ class ImageCache {
     void ConfigureResidency(bool enabled, std::function<void(VAddr, u64)> synchronize = {});
     std::vector<Watch> Watches() const;
     bool RequestDownloads(std::span<const ResourceCache::Range> ranges, bool all);
-    void InvalidateCpu(std::span<const ResourceCache::Range> ranges, bool all = false);
+    bool InvalidateCpu(std::span<const ResourceCache::Range> ranges, bool all = false,
+                       const Image* preserve = nullptr);
     bool HasDirtyImages() const;
     bool HasPendingWrites(VAddr address, u64 size) const;
+    // Each texel must be represented; migration cannot reproduce guest padding.
+    // Micro layouts are accepted only for matching image pairs or a planned
+    // conversion. All other endpoints must be tightly packed linear images.
+    Image* FindDmaImage(VAddr address, u64 size, bool allow_micro, bool clean_target = false);
+    std::vector<TilingEntry> PrepareDmaDetile(const Image& image, ID3D12Resource* source,
+                                              u64 offset) const;
+    void RecordDmaDetile(Image& image, std::span<const TilingEntry> entries,
+                         D3D12_GPU_VIRTUAL_ADDRESS source, ID3D12GraphicsCommandList* commands);
+    std::vector<TilingEntry> PrepareDmaRetile(const Image& image) const;
+    void RecordDmaRetile(Image& image, std::span<const TilingEntry> entries,
+                         ID3D12Resource* destination, u64 offset,
+                         ID3D12GraphicsCommandList* commands);
+    // Returns zero for a direct copy, nullopt when outside the scratch/command budget.
+    std::optional<u64> DmaImageScratchSize(const Image& image, u64 buffer_offset) const;
+    // The caller transitions the raw buffer. If repacking is required, scratch is
+    // a distinct D3D12 default-heap buffer in COPY_DEST with a full native footprint.
+    void RecordDmaImageCopy(Image* source, Image* destination, ID3D12Resource* buffer, u64 offset,
+                            ID3D12GraphicsCommandList* commands, ID3D12Resource* scratch = nullptr);
     Image* FindResolveSource(const VideoCore::ImageInfo& requested, u32 first_layer, u32 layers,
-                             u32 destination_levels);
+                             bool partial_destination, bool uses_fmask);
     Image* FindDepthStencilCopySource(const VideoCore::ImageInfo& requested, u32 first_layer,
                                       u32 layers, bool copy_depth, bool copy_stencil);
     const Statistics& ResidencyStatistics() const { return statistics; }
@@ -99,6 +119,24 @@ class ImageCache {
     u64 MemoryBytes() const;
     void TrimMemory(u64 target, bool writeback);
     void BeginBatch();
+    struct ColorMipTarget {
+        u32 mip;
+        u32 layer;
+    };
+    std::optional<ColorMipTarget> FindColorMipTarget(const Image& source,
+                                                     const VideoCore::ImageInfo& destination,
+                                                     u32 destination_base_layer,
+                                                     u32 destination_layers,
+                                                     bool allow_single_mip_array = false) const;
+    struct ResidentColorMip {
+        Image* image{};
+        u32 mip{};
+        u32 first_layer{};
+    };
+    ResidentColorMip FindResidentColorMip(const VideoCore::ImageInfo& requested,
+                                          DXGI_FORMAT view_format, bool array_view, bool writable,
+                                          bool require_typed_load,
+                                          const std::function<bool(const Image&)>& can_bind);
     using ImageMigration = std::function<bool(Image&, Image&)>;
     Image& GetImage(const VideoCore::ImageInfo& info, DXGI_FORMAT format,
                     D3D12_RESOURCE_FLAGS flags, u32 base_layer = 0, u32 layer_count = 0,
@@ -116,10 +154,11 @@ class ImageCache {
     void RetireUploads(u64 fence);
     // The caller validates the alias layout, pattern and ownership.
     void RecordColorMsaaDepthAlias(Image& source, Image& destination,
-                                   ID3D12GraphicsCommandList* commands,
+                                   ID3D12GraphicsCommandList* commands, u32 first_destination_layer,
                                    ID3D12Resource* color_intermediate);
     void Resolve(Image& source, Image& destination, ID3D12GraphicsCommandList* commands,
-                 u32 first_source_layer, ID3D12Resource* fmask);
+                 u32 first_source_layer, ID3D12Resource* fmask, u32 coverage_samples,
+                 Microsoft::WRL::ComPtr<ID3D12Resource>& copy_scratch);
     void CopyDepthStencil(Image& source, Image& destination, ID3D12GraphicsCommandList* commands,
                           bool copy_depth, bool copy_stencil, u32 first_source_layer = 0);
     // Record only. The caller validates compatible layouts and owns the plane states.
@@ -130,41 +169,46 @@ class ImageCache {
     const std::vector<u8>& MaskShader() const { return transfers.MaskShader(); }
 
   private:
-    bool async_recording{};
-    u32 image_limit{64};
-    bool Overlaps(const Image& image, VAddr address, u64 size) const;
-    void Synchronize(Image& image);
-    bool persistent{};
-    Statistics statistics{};
-    std::function<void(VAddr, u64)> synchronize;
-    const ResourceCache* alias_cache{};
-    void ReclaimResolveScratch();
-    void EnsureSpace(u64 required, u64 cpu_required = 0, bool inserting = false);
-    void EnsureStaging(Image& image, bool download);
-    void CopyRows(Image& image, void* data, bool upload);
-    void UploadStencil(Image& image, ID3D12GraphicsCommandList* commands, VAddr read_address,
-                       VAddr stencil_read_address);
-    void UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* commands, VAddr read_address,
-                           VAddr stencil_read_address);
-    void PrepareStencilDownloads(Image& image, ID3D12GraphicsCommandList* commands);
-    void PrepareMsaaStencilDownloads(Image& image, ID3D12GraphicsCommandList* commands);
-    void CommitStencilDownloads(Image& image);
-    void CommitMsaaStencilDownloads(Image& image);
-    D3D12DeviceContext* device{};
-    D3D12ResourceAllocator allocator;
-    std::vector<D3D12Resource> pending_resolve_scratch;
-    std::vector<std::pair<u64, D3D12Resource>> retired_resolve_scratch;
-    std::shared_ptr<TransferPool> transfer_pool;
-    u64 transfer_fence{};
-    MsaaTransfer transfers;
-    std::unique_ptr<TilingRuntime> tilizer;
-    ResourceCache::Read read;
-    ResourceCache::Write write;
-    std::function<ResourceCache::Identity(VAddr, u64)> canonicalize;
-    std::map<std::vector<u64>, std::unique_ptr<Image>> images;
-    std::map<std::pair<DXGI_FORMAT, u32>, bool> depth_stencil_support;
-    u64 batch{}, age{};
-    u64 cpu_bytes{}, native_bytes{};
+      void CopyColorBytes(Image& source, Image& destination, ID3D12GraphicsCommandList* commands,
+                          u32 first_source_layer,
+                          Microsoft::WRL::ComPtr<ID3D12Resource>& copy_scratch);
+      bool async_recording{};
+      bool unrestricted_copy_pitch{};
+      u32 image_limit{64};
+      bool Overlaps(const Image& image, VAddr address, u64 size) const;
+      void Synchronize(Image& image);
+      bool persistent{};
+      Statistics statistics{};
+      std::function<void(VAddr, u64)> synchronize;
+      const ResourceCache* alias_cache{};
+      void ReclaimResolveScratch();
+      void EnsureSpace(u64 required, u64 cpu_required = 0, bool inserting = false);
+      std::vector<TilingEntry> PrepareDmaTiling(const Image& image, bool retile) const;
+      void EnsureStaging(Image& image, bool download);
+      void CopyRows(Image& image, void* data, bool upload);
+      void UploadStencil(Image& image, ID3D12GraphicsCommandList* commands, VAddr read_address,
+                         VAddr stencil_read_address);
+      void UploadMsaaStencil(Image& image, ID3D12GraphicsCommandList* commands, VAddr read_address,
+                             VAddr stencil_read_address);
+      void PrepareStencilDownloads(Image& image, ID3D12GraphicsCommandList* commands);
+      void PrepareMsaaStencilDownloads(Image& image, ID3D12GraphicsCommandList* commands);
+      void CommitStencilDownloads(Image& image);
+      void CommitMsaaStencilDownloads(Image& image);
+      D3D12DeviceContext* device{};
+      D3D12ResourceAllocator allocator;
+      std::vector<D3D12Resource> pending_resolve_scratch;
+      std::vector<std::pair<u64, D3D12Resource>> retired_resolve_scratch;
+      std::shared_ptr<TransferPool> transfer_pool;
+      u64 transfer_fence{};
+      MsaaTransfer transfers;
+      std::unique_ptr<TilingRuntime> tilizer;
+      ResourceCache::Read read;
+      ResourceCache::Write write;
+      std::function<ResourceCache::Identity(VAddr, u64)> canonicalize;
+      std::map<std::vector<u64>, std::unique_ptr<Image>> images;
+      std::map<std::pair<DXGI_FORMAT, u32>, bool> depth_stencil_support;
+      u64 batch{}, age{};
+      u64 cpu_bytes{}, native_bytes{};
 };
 constexpr u32 NarrowSrgbChannels(vk::Format format) {
     if (format == vk::Format::eR8Srgb)
@@ -216,13 +260,15 @@ constexpr u32 PaddedColorChannels(vk::Format format) {
 }
 // Checks guest color encoding, not layout or the native resource's view permissions.
 bool MatchesColorEncoding(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b);
+bool CanStageColorByteCopy(const VideoCore::ImageInfo& a, const VideoCore::ImageInfo& b);
 // Keep the guest's native DXGI mapping for vertex-input element layout.
 DXGI_FORMAT ConvertFormat(vk::Format format);
 // Texture views can use a different physical representation than the guest layout.
 DXGI_FORMAT ConvertImageFormat(vk::Format format);
-constexpr bool IsPackedFloatStorage(DXGI_FORMAT format) {
-    return format == DXGI_FORMAT_R11G11B10_FLOAT || format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+constexpr bool IsPackedColorStorage(DXGI_FORMAT format) {
+    return format == DXGI_FORMAT_R11G11B10_FLOAT || format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
+           format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R10G10B10A2_UINT;
 }
-bool SupportsPackedFloatStorage(ID3D12Device* device, DXGI_FORMAT format, bool volume,
+bool SupportsPackedColorStorage(ID3D12Device* device, DXGI_FORMAT format, bool volume,
                                 bool requires_load);
 } // namespace D3D12

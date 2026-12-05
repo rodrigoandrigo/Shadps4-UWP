@@ -19,6 +19,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
 #include "shader_recompiler/ir/passes/ir_passes.h"
+#include "video_core/renderer_d3d12/depth_bounds.h"
 #include "video_core/renderer_d3d12/image_buffer_alias.h"
 #include "video_core/renderer_d3d12/logic_op_format.h"
 #include "video_core/renderer_d3d12/profile.h"
@@ -103,7 +104,8 @@ size_t InfoBytes(const Shader::Info& info) {
 }
 size_t PreparedBytes(const PreparedShader& prepared) {
     size_t bytes = sizeof(prepared) + InfoBytes(prepared.shader.info) +
-                   prepared.words.capacity() * sizeof(u32);
+                   prepared.words.capacity() * sizeof(u32) +
+                   prepared.shader.write_only_typed_images.capacity() * sizeof(u8);
     for (const auto& [binding, table] : prepared.shader.image_address_tables)
         bytes += sizeof(binding) + sizeof(table) + table.capacity() * sizeof(u32) + 32;
     return bytes;
@@ -1952,8 +1954,9 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
     const ShaderBinary& vertex, const Shader::HwFragmentRuntimeInfo& fragment, bool flat_last,
     RectangleMode mode, bool transform_viewport, bool route_raster_indices) {
     const bool points = mode == RectangleMode::Points;
-    const bool quads = mode == RectangleMode::QuadFill || mode == RectangleMode::QuadStripFill;
-    const bool quad_strip = mode == RectangleMode::QuadStripFill;
+    const bool strip_windows = mode == RectangleMode::QuadStripWindows;
+    const bool quad_strip = mode == RectangleMode::QuadStripFill || strip_windows;
+    const bool quads = mode == RectangleMode::QuadFill || quad_strip;
     const auto first = vertex.hlsl.find("struct SPIRV_Cross_Output");
     const auto last = vertex.hlsl.find("};", first);
     if (first == std::string::npos || last == std::string::npos || last - first > 16384)
@@ -1981,6 +1984,11 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
                     std::string(quads ? "4" : "3") + "], " +
                     (quads ? "uint primitive : SV_PrimitiveID, " : "") + "inout " + stream + "<" +
                     std::string(quads ? "ShadQuadOutput" : "SPIRV_Cross_Output") + "> stream) {\n";
+    if (strip_windows) {
+        // Native line adjacency slides by one vertex. Keep every second window
+        // and reconstruct the original PrimitiveID before emitting triangles.
+        result->hlsl += "if ((primitive & 1u) != 0u) return;\nprimitive >>= 1u;\n";
+    }
     if (quads) {
         result->hlsl += "SPIRV_Cross_Output v[4]; v[0] = input[1]; v[2] = input[0]; ";
         result->hlsl += quad_strip ? "v[1] = input[3]; v[3] = input[2];\n"
@@ -2001,7 +2009,7 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
                         "v[0] = input[corner]; v[1] = input[(corner+1)%3]; "
                         "v[2] = input[(corner+2)%3]; v[3] = input[0];\n";
     }
-    std::string quad_fields;
+    std::string quad_fields, viewport_index;
     const auto body = vertex.hlsl.find('{', first);
     std::istringstream members(vertex.hlsl.substr(body + 1, last - body - 1));
     for (std::string member; std::getline(members, member, ';');) {
@@ -2023,6 +2031,8 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
         const bool raster_index = IsRasterIndex(semantic);
         if (raster_index && (!route_raster_indices || type != "uint"))
             throw std::runtime_error("D3D12 rectangle/quad requires scalar raster-index routing");
+        if (semantic == "SV_ViewportArrayIndex")
+            viewport_index = name;
         if (integer && !quads && !raster_index && !semantic.starts_with("TEXCOORD"))
             throw std::runtime_error("D3D12 RectList cannot lower this integer system value");
         if (quads) {
@@ -2046,13 +2056,25 @@ std::shared_ptr<const ShaderBinary> ShaderCache::CompileRectangle(
     }
     if (transform_viewport) {
         const auto value = "v[i]." + position;
-        result->hlsl += "for(uint i=0;i<4;++i) { uint flags = ViewportFlags[0].x; "
-                        "if ((flags & 4) != 0) { float2 window = " +
-                        value + ".xy * ViewportXY[0].xy + ViewportXY[0].zw; " + value +
+        // Raster indices have been copied from input[0] to every corner.
+        // Use the same viewport for clip-space adjustment and GS output.
+        result->hlsl += "uint viewport = " +
+                        (viewport_index.empty() ? std::string("0") : "v[0]." + viewport_index) +
+                        "; if(viewport>=16) viewport=0; "
+                        "uint flags = ViewportFlags[viewport/4][viewport%4]; "
+                        "for(uint i=0;i<4;++i) { ";
+        if (!viewport_index.empty())
+            result->hlsl += "v[i]." + viewport_index + " = viewport; ";
+        result->hlsl += "if ((flags & 4) != 0) { float2 window = " + value +
+                        ".xy * ViewportXY[viewport].xy + ViewportXY[viewport].zw; " + value +
                         ".xy = float2(window.x/8192.0-1.0,1.0-window.y/8192.0); } else { "
                         "if((flags&1)!=0) " +
                         value + ".x = -" + value + ".x; if((flags&2)!=0) " + value + ".y = -" +
-                        value + ".y; } }\n";
+                        value + ".y; } ";
+        // Use the reconstructed homogeneous position, including the fourth
+        // corner. The constant is only set when viewport endpoints were swapped.
+        result->hlsl += "if((flags&" + std::to_string(RasterizerLogic::InvertViewportDepth) +
+                        ")!=0) " + value + ".z = " + value + ".w - " + value + ".z; }\n";
     }
     if (quads) {
         result->hlsl += "for(uint i=0;i<4;++i) { ShadQuadOutput expanded; "

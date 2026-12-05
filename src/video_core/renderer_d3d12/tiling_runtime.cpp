@@ -383,6 +383,37 @@ void Transfer(uint tiled_address, uint linear_address) {
 [numthreads(64, 1, 1)]
 void main(uint3 dispatch : SV_DispatchThreadID) {
     uint texel = dispatch.x + dispatch.y * (65535u * 64u);
+#if PACKED_RETILE
+    // Thin starts with x0, y0; Display starts with x0, x1. For 8-bit
+    // texels the same DWORD owns a 2x2 Thin group or a 4x1 Display group.
+    // For 16-bit texels both own a horizontal pair.
+    const uint lanes = 32u / BITS_PER_PIXEL;
+#if MICRO_TILE_MODE == ADDR_SURF_DISPLAY_MICRO_TILING
+    const uint columns_per_word = lanes;
+#else
+    const uint columns_per_word = 2u;
+#endif
+    const uint rows_per_word = lanes / columns_per_word;
+    const uint words_per_row = info.width / columns_per_word;
+    const uint word_rows = info.visible_height / rows_per_word;
+    if (texel >= info.num_texels / lanes)
+        return;
+    const uint x = (texel % words_per_row) * columns_per_word;
+    const uint y = ((texel / words_per_row) % word_rows) * rows_per_word;
+    const uint z = texel / (words_per_row * word_rows);
+    const uint linear_base = info.linear_offset + z * info.depth_pitch + y * info.row_pitch +
+                        x * BYTES_PER_PIXEL;
+    uint value = 0u;
+    [unroll]
+    for (uint lane = 0u; lane < lanes; ++lane) {
+        uint source_address = linear_base + (lane / columns_per_word) * info.row_pitch +
+                              (lane % columns_per_word) * BYTES_PER_PIXEL;
+        value |= LoadBits(source_address, BITS_PER_PIXEL) << (lane * BITS_PER_PIXEL);
+    }
+    const uint to = info.tiled_offset + ComputeSurfaceAddrFromCoordMicroTiled(
+        x, y, info.slice + z, info.pitch, info.height, 1u, 0u);
+    dest_data.Store(to, value);
+#else
     if (texel >= info.num_texels)
         return;
     uint x = texel % info.width;
@@ -409,6 +440,7 @@ void main(uint3 dispatch : SV_DispatchThreadID) {
     uint linear_offset = info.linear_offset + z * info.depth_pitch + y * info.row_pitch +
                          x * native_bytes;
     Transfer(tiled_offset, linear_offset);
+#endif
 }
 
 )";
@@ -440,15 +472,15 @@ Microsoft::WRL::ComPtr<ID3D12RootSignature> CreateRootSignature(ID3D12Device* de
     return root;
 }
 
-constexpr size_t TilingSpecCount = 19;
+constexpr size_t TilingSpecCount = 20;
 
 std::array<std::wstring, TilingSpecCount> SpecDefines(std::span<const u32, TilingSpecCount> specs) {
     static constexpr std::array<const wchar_t*, TilingSpecCount> names{
-        L"BITS_PER_PIXEL",    L"NUM_SAMPLES",    L"MICRO_TILE_MODE", L"MICRO_TILE_THICKNESS",
-        L"IS_TILER",          L"ARRAY_MODE",     L"PIPE_CONFIG",     L"BANK_WIDTH",
-        L"BANK_HEIGHT",       L"NUM_BANKS",      L"NUM_BANK_BITS",   L"TILE_SPLIT_BYTES",
-        L"MACRO_TILE_ASPECT", L"IS_MACRO_TILED", L"LOGIC_OP",        L"SWAP_4444",
-        L"RGB96_ALPHA",       L"COLOR_PACKING",  L"HOST_COLOR_BYTES"};
+        L"BITS_PER_PIXEL",    L"NUM_SAMPLES",    L"MICRO_TILE_MODE",  L"MICRO_TILE_THICKNESS",
+        L"IS_TILER",          L"ARRAY_MODE",     L"PIPE_CONFIG",      L"BANK_WIDTH",
+        L"BANK_HEIGHT",       L"NUM_BANKS",      L"NUM_BANK_BITS",    L"TILE_SPLIT_BYTES",
+        L"MACRO_TILE_ASPECT", L"IS_MACRO_TILED", L"LOGIC_OP",         L"SWAP_4444",
+        L"RGB96_ALPHA",       L"COLOR_PACKING",  L"HOST_COLOR_BYTES", L"PACKED_RETILE"};
     std::array<std::wstring, TilingSpecCount> defines{};
     for (size_t index = 0; index < names.size(); ++index) {
         defines[index] = std::wstring{L"-D"} + names[index] + L"=" + std::to_wstring(specs[index]);
@@ -476,7 +508,7 @@ u32 EntryHeight(const VideoCore::ImageInfo& info, u32 mip) {
 }
 
 std::array<u32, TilingSpecCount> SpecValues(const VideoCore::ImageInfo& info, bool is_tiler,
-                                            bool logic_op) {
+                                            bool logic_op, bool packed_retile) {
     const auto micro_tile_mode = AmdGpu::GetMicroTileMode(info.tile_mode);
     const bool macro = AmdGpu::IsMacroTiled(info.array_mode);
     const u32 thickness = AmdGpu::GetMicroTileThickness(info.array_mode);
@@ -501,7 +533,8 @@ std::array<u32, TilingSpecCount> SpecValues(const VideoCore::ImageInfo& info, bo
         u32(info.pixel_format == vk::Format::eB4G4R4A4UnormPack16),
         rgb96_alpha,
         u32(packing),
-        ColorCarrierBytes(packing)};
+        ColorCarrierBytes(packing),
+        u32(packed_retile)};
     if (macro) {
         const auto macro_tile_mode =
             AmdGpu::CalculateMacrotileMode(info.tile_mode, info.num_bits, info.num_samples);
@@ -742,8 +775,8 @@ void TilingRuntime::BeginOperation() {
 }
 
 ID3D12PipelineState* TilingRuntime::Pipeline(const VideoCore::ImageInfo& info, bool is_tiler,
-                                             bool logic_op) {
-    const auto specs = SpecValues(info, is_tiler, logic_op);
+                                             bool logic_op, bool packed_retile) {
+    const auto specs = SpecValues(info, is_tiler, logic_op, packed_retile);
     const u64 hash = KeyHash(specs);
     if (const auto it = pipelines.find(hash); it != pipelines.end())
         return it->second.Get();
@@ -763,16 +796,20 @@ ID3D12PipelineState* TilingRuntime::Pipeline(const VideoCore::ImageInfo& info, b
 
 void TilingRuntime::Dispatch(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
                              std::span<const TilingEntry> entries, bool is_tiler, bool logic_op,
-                             u32 logic_mask) {
+                             u32 logic_mask, D3D12_GPU_VIRTUAL_ADDRESS resident_source,
+                             bool packed_retile) {
     if (is_tiler)
         Transition(commands, active->input, active->input_state,
                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Transition(commands, active->output, active->output_state,
                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     commands->SetComputeRootSignature(root.Get());
-    commands->SetPipelineState(Pipeline(info, is_tiler, logic_op));
-    commands->SetComputeRootShaderResourceView(
-        0, (is_tiler ? active->input.Get() : active->staging.Get())->GetGPUVirtualAddress());
+    commands->SetPipelineState(Pipeline(info, is_tiler, logic_op, packed_retile));
+    if (!resident_source) {
+        resident_source =
+            (is_tiler ? active->input.Get() : active->staging.Get())->GetGPUVirtualAddress();
+    }
+    commands->SetComputeRootShaderResourceView(0, resident_source);
     commands->SetComputeRootUnorderedAccessView(1, active->output->GetGPUVirtualAddress());
     const auto format = logic_op ? GetLogicOpFormat(ConvertFormat(info.pixel_format),
                                                     GetLogicOpPackedFormat(info.pixel_format))
@@ -798,7 +835,8 @@ void TilingRuntime::Dispatch(ID3D12GraphicsCommandList* commands, const VideoCor
                                  format.offsets,
                                  logic_mask};
         commands->SetComputeRoot32BitConstants(2, 25, &translation, 0);
-        const u32 groups = (entry.texels + 63) / 64;
+        const u32 threads = packed_retile ? entry.texels / (32u / info.num_bits) : entry.texels;
+        const u32 groups = (threads + 63) / 64;
         commands->Dispatch(std::min(groups, 65535u), (groups + 65534) / 65535, 1);
     }
 }
@@ -840,9 +878,24 @@ void TilingRuntime::OutputToImage(ID3D12GraphicsCommandList* commands,
     }
 }
 
-void TilingRuntime::OutputToBuffer(ID3D12GraphicsCommandList* commands, u64 bytes) {
+void TilingRuntime::ImageToInput(ID3D12GraphicsCommandList* commands, ID3D12Resource* image,
+                                 std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints) {
+    for (u32 subresource = 0; subresource < footprints.size(); ++subresource) {
+        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
+        source.pResource = image;
+        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        source.SubresourceIndex = subresource;
+        destination.pResource = active->input.Get();
+        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        destination.PlacedFootprint = footprints[subresource];
+        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    }
+}
+
+void TilingRuntime::OutputToBuffer(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
+                                   u64 offset, u64 bytes) {
     Transition(commands, active->output, active->output_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    commands->CopyBufferRegion(active->tile_readback.Get(), 0, active->output.Get(), 0, bytes);
+    commands->CopyBufferRegion(destination, offset, active->output.Get(), 0, bytes);
 }
 
 void TilingRuntime::Detile(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
@@ -860,6 +913,36 @@ void TilingRuntime::Detile(ID3D12GraphicsCommandList* commands, const VideoCore:
     Dispatch(commands, info, entries, false, logic_op, logic_mask);
     OutputToImage(commands, entries, image, footprints);
 }
+void TilingRuntime::DetileResident(ID3D12GraphicsCommandList* commands,
+                                   const VideoCore::ImageInfo& info,
+                                   std::span<const TilingEntry> entries,
+                                   D3D12_GPU_VIRTUAL_ADDRESS source, ID3D12Resource* image,
+                                   std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints) {
+    BeginOperation();
+    RequestBuffer(active->output, FootprintBytes(entries), D3D12_HEAP_TYPE_DEFAULT,
+                  D3D12_RESOURCE_STATE_COMMON, active->output_state,
+                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    Dispatch(commands, info, entries, false, false, 15, source);
+    OutputToImage(commands, entries, image, footprints);
+}
+void TilingRuntime::TileResident(ID3D12GraphicsCommandList* commands,
+                                 const VideoCore::ImageInfo& info,
+                                 std::span<const TilingEntry> entries, ID3D12Resource* image,
+                                 std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,
+                                 ID3D12Resource* destination, u64 offset) {
+    BeginOperation();
+    RequestBuffer(active->input, FootprintBytes(entries), D3D12_HEAP_TYPE_DEFAULT,
+                  D3D12_RESOURCE_STATE_COPY_DEST, active->input_state);
+    RequestBuffer(active->output, info.guest_size, D3D12_HEAP_TYPE_DEFAULT,
+                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, active->output_state,
+                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    // The validated full tiles write every byte. No CPU seed or readback is needed.
+    ImageToInput(commands, image, footprints);
+    const bool packed_retile = info.num_bits == 8 || info.num_bits == 16;
+    Dispatch(commands, info, entries, true, false, 15, 0, packed_retile);
+    OutputToBuffer(commands, destination, offset, info.guest_size);
+}
+
 ID3D12Resource* TilingRuntime::Tile(ID3D12GraphicsCommandList* commands,
                                     const VideoCore::ImageInfo& info,
                                     std::span<const TilingEntry> entries, ID3D12Resource* image,
@@ -876,20 +959,11 @@ ID3D12Resource* TilingRuntime::Tile(ID3D12GraphicsCommandList* commands,
                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     CopyFromGuest(commands, guest, reader, info.guest_size);
     commands->CopyBufferRegion(active->output.Get(), 0, active->staging.Get(), 0, info.guest_size);
-    for (u32 subresource = 0; subresource < entries.size(); ++subresource) {
-        D3D12_TEXTURE_COPY_LOCATION source{}, destination{};
-        source.pResource = image;
-        source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        source.SubresourceIndex = subresource;
-        destination.pResource = active->input.Get();
-        destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        destination.PlacedFootprint = footprints[subresource];
-        commands->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-    }
+    ImageToInput(commands, image, footprints);
     Dispatch(commands, info, entries, true, logic_op, logic_mask);
     RequestBuffer(active->tile_readback, info.guest_size, D3D12_HEAP_TYPE_READBACK,
                   D3D12_RESOURCE_STATE_COPY_DEST, active->heap_state);
-    OutputToBuffer(commands, info.guest_size);
+    OutputToBuffer(commands, active->tile_readback.Get(), 0, info.guest_size);
     return active->tile_readback.Get();
 }
 } // namespace D3D12

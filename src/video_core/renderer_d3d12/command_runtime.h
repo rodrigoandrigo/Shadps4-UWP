@@ -78,6 +78,7 @@ class CommandRuntime {
         std::vector<u32> converted_indices;
         bool converted_indices_are_ordinals{};
         bool converted_indices_require_static_restart{};
+        bool converted_indices_use_programmable_fetch{};
         std::optional<GpuCommands::Arguments> indirect;
         std::optional<GpuCommands::Expansion> expansion;
         u32 source_index_count{};
@@ -130,6 +131,8 @@ class CommandRuntime {
         u32 count{}, instances{1}, first_vertex{}, first_instance{};
         VAddr index_address{};
         bool index_buffer_bound{};
+        bool native_packed_index_swap{};
+        u32 direct_custom_restart16{UINT32_MAX};
         VAddr border_colors{};
         DXGI_FORMAT index_format{DXGI_FORMAT_R16_UINT};
         AmdGpu::IndexSwapMode index_swap{AmdGpu::IndexSwapMode::None};
@@ -176,10 +179,12 @@ class CommandRuntime {
                           const VideoCore::ImageInfo& destination, u32 base_layer, u32 layers,
                           bool copy_depth, bool copy_stencil);
     void MaterializeColorClear(const AmdGpu::ColorBuffer& buffer, const VideoCore::ImageInfo& info,
-                               bool decompress_fmask = false);
+                               bool decompress_fmask = false, bool allow_eqaa_resolve = false);
     std::shared_ptr<VideoCore::ResidentFrame> CapturePresentation(const VideoCore::ImageInfo& info);
     u64 Flush(bool synchronize_guest = true);
     ResourceCache& Resources() { return resources; }
+    bool TryCopyResidentBuffer(VAddr destination, VAddr source, u32 size);
+    bool TryFillResidentBuffer(VAddr destination, u32 size, u32 value);
     u32 StrmoutFilledSize();
     std::span<u8, 65536> Gds();
     const TransferPool& Transfers() const { return *transfer_pool; }
@@ -224,8 +229,13 @@ class CommandRuntime {
     };
     void MaterializeColorClearImpl(const AmdGpu::ColorBuffer& buffer,
                                    const VideoCore::ImageInfo& info,
-                                   const VideoCore::ImageInfo* fmask = nullptr);
+                                   const VideoCore::ImageInfo* fmask = nullptr,
+                                   bool allow_eqaa_resolve = false);
     void DrawClearOnly(const DrawRequest& request);
+    bool TryResidentBufferTransfer(VAddr destination, VAddr source, u32 size,
+                                   std::optional<u32> fill);
+    bool PrepareBufferFill();
+    void RecordBufferFill(const ResourceCache::PresentationWrite& target, u32 size, u32 value);
     bool failed{}, trimming_memory{}, recovery_abandoned{}, destruction_drained{};
     bool output_merger_logic_op_supported{}, uint4_render_target_supported{};
     MemoryBudget memory_budget;
@@ -260,8 +270,10 @@ class CommandRuntime {
     void SynchronizeImages(std::span<const ResourceCache::Range> ranges, bool invalidate,
                            bool all = false);
     void CompleteImages(std::span<const ResourceCache::Range> cpu_ranges = {});
+    bool CanReadResidentColorMip(const ImageCache::Image& image);
     bool MigrateResidentImage(ImageCache::Image& source, ImageCache::Image& destination);
     Microsoft::WRL::ComPtr<ID3D12Resource> image_migration_scratch;
+    Microsoft::WRL::ComPtr<ID3D12Resource> color_copy_scratch;
     u64 SubmitCommands(u64 fence = 0);
     explicit CommandRuntime(D3D12DeviceContext& shared) : device{shared} {}
     CommandRuntime& NextContext(std::span<const ResourceCache::Range> writes = {},
@@ -304,6 +316,7 @@ class CommandRuntime {
     std::vector<D3D12Resource> input_resources;
     D3D12DescriptorArena resource_descriptors, sampler_descriptors;
     D3D12DescriptorArena color_descriptors, depth_descriptors;
+    D3D12DescriptorArena fill_cpu_descriptor, fill_gpu_descriptor;
     ShaderCache shaders;
     ResourceCache resources;
     ResourceCache inputs;

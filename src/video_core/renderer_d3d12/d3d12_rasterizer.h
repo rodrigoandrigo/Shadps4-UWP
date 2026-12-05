@@ -60,6 +60,8 @@ class Rasterizer final : public VideoCore::GpuCommandSink, public VideoCore::Gpu
     u32 ReadDataFromGds(u32 offset) override;
     bool OcclusionCounter(u64& value, bool reset = false) override;
     void ProcessDownloadImages() override {}
+    void PreparePredicateRead(VAddr address, u64 size) override;
+    bool TryCpWriteBacking(VAddr address, const void* data, u64 size) override;
     void CpSync() override;
     u64 Flush() override;
     void Finish() override;
@@ -124,6 +126,7 @@ class Rasterizer final : public VideoCore::GpuCommandSink, public VideoCore::Gpu
     void DrawImpl(bool indexed, u32 index_offset, std::optional<IndirectDraw> indirect,
                   bool gpu_conversion = true);
     void Read(VAddr address, std::span<u8> data);
+    void ReadForCommand(VAddr address, std::span<u8> data);
     void Write(VAddr address, std::span<const u8> data);
     void Dispatch(std::array<u32, 3> groups, VAddr indirect_address = 0);
     AmdGpu::Liverpool& liverpool;

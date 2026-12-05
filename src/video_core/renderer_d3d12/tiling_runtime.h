@@ -44,6 +44,16 @@ class TilingRuntime {
                 ID3D12Resource* image,
                 std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,
                 bool logic_op = false, u32 logic_mask = 15, const Reader& reader = {});
+    // The caller keeps the raw buffer alive and in NON_PIXEL_SHADER_RESOURCE.
+    void DetileResident(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
+                        std::span<const TilingEntry> entries, D3D12_GPU_VIRTUAL_ADDRESS source,
+                        ID3D12Resource* image,
+                        std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints);
+    // Only for full, padding-free writes. Both external resources must be in copy states.
+    void TileResident(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
+                      std::span<const TilingEntry> entries, ID3D12Resource* image,
+                      std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,
+                      ID3D12Resource* destination, u64 offset);
     ID3D12Resource* Tile(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
                          std::span<const TilingEntry> entries, ID3D12Resource* image,
                          std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints,
@@ -51,33 +61,39 @@ class TilingRuntime {
                          const Reader& reader = {});
 
   private:
-    ID3D12PipelineState* Pipeline(const VideoCore::ImageInfo& info, bool is_tiler, bool logic_op);
-    void Dispatch(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
-                  std::span<const TilingEntry> entries, bool is_tiler, bool logic_op,
-                  u32 logic_mask);
-    void CopyFromGuest(ID3D12GraphicsCommandList* commands, std::span<const u8> bytes,
-                       const Reader& reader = {}, u64 size = 0);
-    void OutputToImage(ID3D12GraphicsCommandList* commands, std::span<const TilingEntry> entries,
-                       ID3D12Resource* image,
-                       std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints);
-    void OutputToBuffer(ID3D12GraphicsCommandList* commands, u64 bytes);
-    D3D12Resource& RequestBuffer(D3D12Resource& buffer, u64 size, D3D12_HEAP_TYPE heap,
-                                 D3D12_RESOURCE_STATES initial_state, D3D12_RESOURCE_STATES& state,
-                                 D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
-    void BeginOperation();
-    void Transition(ID3D12GraphicsCommandList* commands, D3D12Resource& buffer,
-                    D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES next);
-    D3D12DeviceContext* device{};
-    class ShaderCache* shaders{};
-    D3D12ResourceAllocator allocator;
-    std::shared_ptr<TransferPool> transfer_pool;
-    u64 transfer_fence{};
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-    std::unordered_map<u64, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines;
-    struct Operation {
-        D3D12Resource staging, input, output, tile_readback;
-        D3D12_RESOURCE_STATES heap_state{}, input_state{}, output_state{};
-    };
+      ID3D12PipelineState* Pipeline(const VideoCore::ImageInfo& info, bool is_tiler, bool logic_op,
+                                    bool packed_retile);
+      void Dispatch(ID3D12GraphicsCommandList* commands, const VideoCore::ImageInfo& info,
+                    std::span<const TilingEntry> entries, bool is_tiler, bool logic_op,
+                    u32 logic_mask, D3D12_GPU_VIRTUAL_ADDRESS resident_source = 0,
+                    bool packed_retile = false);
+      void CopyFromGuest(ID3D12GraphicsCommandList* commands, std::span<const u8> bytes,
+                         const Reader& reader = {}, u64 size = 0);
+      void OutputToImage(ID3D12GraphicsCommandList* commands, std::span<const TilingEntry> entries,
+                         ID3D12Resource* image,
+                         std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints);
+      void ImageToInput(ID3D12GraphicsCommandList* commands, ID3D12Resource* image,
+                        std::span<const D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints);
+      void OutputToBuffer(ID3D12GraphicsCommandList* commands, ID3D12Resource* destination,
+                          u64 offset, u64 bytes);
+      D3D12Resource& RequestBuffer(D3D12Resource& buffer, u64 size, D3D12_HEAP_TYPE heap,
+                                   D3D12_RESOURCE_STATES initial_state,
+                                   D3D12_RESOURCE_STATES& state,
+                                   D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE);
+      void BeginOperation();
+      void Transition(ID3D12GraphicsCommandList* commands, D3D12Resource& buffer,
+                      D3D12_RESOURCE_STATES& state, D3D12_RESOURCE_STATES next);
+      D3D12DeviceContext* device{};
+      class ShaderCache* shaders{};
+      D3D12ResourceAllocator allocator;
+      std::shared_ptr<TransferPool> transfer_pool;
+      u64 transfer_fence{};
+      Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+      std::unordered_map<u64, Microsoft::WRL::ComPtr<ID3D12PipelineState>> pipelines;
+      struct Operation {
+          D3D12Resource staging, input, output, tile_readback;
+          D3D12_RESOURCE_STATES heap_state{}, input_state{}, output_state{};
+      };
     std::vector<std::unique_ptr<Operation>> operations;
     Operation* active{};
 };

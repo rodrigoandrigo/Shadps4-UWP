@@ -1,5 +1,38 @@
 # Renderer D3D12: estado de implementação
 
+
+## Conferência de retângulos e tessellation da árvore Kyty-Memory — 05/12/2026
+
+Comparada a árvore Shadps4-UWP-Kyty-Memory com o renderer atual após o checkpoint 118. As correções compatíveis solicitadas já estavam presentes; não foi necessário alterar novamente o código de emulação.
+
+### Retângulos
+
+O caminho direct_rectangle_viewport já transforma os vértices no GS auxiliar, evitando stream-out/replay nos casos elegíveis. A implementação atual também preserva roteamento de viewport/layer, profundidade invertida e quad strips. Substituir os arquivos pela origem removeria essas extensões.
+
+### Tessellation
+
+A configuração LS/HS/DS em Rasterizer::DrawImpl é idêntica à origem, desconsiderando espaços. A vinculação dos estágios, pontos de controle, domínio, particionamento e topologia já estão implementados. Na origem, CompileNativeSpirv usa spirv_to_dxil.dll para HS/DS/GS; essa parte depende de Mesa e não foi importada. O caminho atual mantém SPIR-V → SPIRV-Cross/HLSL → DXC/DXIL, valida a interface entre os estágios e preserva a rejeição das combinações sem semântica suportada.
+
+Validação desta conferência: núcleo Release atualizado e [197 cenários aprovados](../Build/D3D12Parity/eeedd554f371448c8d6465ce24920363/summary.json), incluindo 30 casos novos de cobertura de retângulos com as seis permutações de vértices e cinco configurações de viewport, draw e readback. A bateria existente também exercitou hull/domain HLSL, interfaces float/int/uint, arrays, matrizes, builtins, barreiras rejeitadas e tessellation point mode. D3D12_VALIDATION_PASS errors=0. Runner temporário: Build/Integration-Kyty-Rect-Tess-1796494982082/Run.ps1. Não houve mudança de comportamento de emulação, novo teste de framework, instalação de pacote, gameplay ou validação em console. Os homebrews OpenOrbis existentes continuam pendentes de execução no PS4.
+
+## Integração do checkpoint 118 — 05/12/2026
+
+Conciliados os 29 arquivos do pacote cumulativo com a árvore local; 24 receberam alterações em relação ao checkpoint 47. Foram preservadas as correções F147/08/12/24/47, incluindo os carriers SNORM/RGB96, resolve sRGB, seleção de camadas e batching indireto. A interface comum do command sink foi adaptada para os acessos CPU coordenados usados pelos novos comandos.
+
+- Cópias brutas entre famílias DXGI distintas usam um buffer intermediário e podem preencher o canto superior esquerdo de um destino maior. Cada bloco BC corresponde a um texel de 64/128 bits quando apenas um lado é comprimido. Os footprints descrevem a região, com orçamento de 32 MiB; não há conversão de cor, decode ou recompressão. Mips, camadas e bytes fora da região são preservados. MSAA, depth/stencil, FMASK, backing sobreposto e blocos BC parciais continuam excluídos desse caminho.
+- FMASK/EQAA: codificações de até 16 amostras de cobertura e 1/2/4/8 fragmentos armazenados, com mapas GPU de duas palavras quando necessário. O resolve pondera os fragmentos pelo mapa de cobertura. O caminho CMASK explícito EQAA continua rejeitado; não há suporte geral a DCC ou geração de FMASK por draws nativos.
+- Imagens residentes: seleção de mips/slices para views e feedback, layout linear BC validado pelos bytes reais de cada mip e resolve nativo de regiões quando as capacidades do dispositivo permitem. O helper BC foi adaptado à altura linear já corrigida nesta árvore; o diagnóstico existente usa agora alocações BC alinhadas reais.
+- Índices e draws: conversão GPU de restart R16 personalizado para R32, preservando índices legítimos 0xffff, permutações de bytes/words e índices iniciando no segundo halfword. Caminhos de quad strip, limites de índices e grupos incompletos foram integrados ao batching indireto existente, mantendo o snapshot do contador.
+- Command processor: WAIT_REG_MEM, semáforos, predicados e leituras de indirect buffers sincronizam os intervalos consumidos; escritas CP podem atualizar backing através do runtime. Leases são liberados antes de suspender a fila.
+
+### Validação local do checkpoint 118
+
+Núcleo UWP Release compilado e diagnóstico temporário por scripts, sem janela nem entrada de teclado/mouse, usando os objetos reais de produção. Resultado final: [summary.json](../Build/D3D12Parity/a651e12fa65f4d8895610779d94a8a33/summary.json), **167 cenários**, exit code 0 e D3D12_VALIDATION_PASS errors=0. O conjunto anterior de 142 cenários foi ampliado com nove cópias brutas entre formatos, quatro resolves EQAA de cobertura 16 e 12 verificações de índices/restart com readback. As cópias conferem todas as camadas/mips, padding e regiões externas; EQAA confere médias ponderadas e destino maior. Imports/link do núcleo nativo foram conferidos sem compilador Mesa. O diagnóstico existente de 108 cenários também passou separadamente: [summary.json](../Build/D3D12Parity/35f3fdf9bc21434d907fa46c199d5918/summary.json).
+
+O runner e a fonte temporários ficam em Build/Integration-checkpoint118-0e8429ed-0f67-454a-bedf-76c724c34636. A fonte OpenOrbis [hardware/cp-memory](hardware/cp-memory/README.md) exercita WRITE_DATA, WAIT_REG_MEM, MEM_SEMAPHORE e INDIRECT_BUFFER; apenas sua sintaxe foi conferida com declarações locais no PC. Build/link OpenOrbis e execução em PS4 ainda não foram realizados.
+
+Esta validação não cobre gameplay, desempenho em jogos, Xbox ou todas as combinações de residência/feedback/quad strip indireto e produtores GPU para o command processor. Não foi instalado pacote ou certificado. Mantidos SPIR-V → SPIRV-Cross/HLSL → DXC/DXIL, ausência de dependência GDK, swap de 8 GiB e solicitação de limite de 4996 MiB.
+
 ## Integração do checkpoint 47 — 03/12/2026
 
 Conciliado o pacote cumulativo com checkpoint 24 e F147/08/12, preservando SNORM, RGB565, BC, MRT, clears limitados à área comum e resolve sRGB.
@@ -1235,4 +1268,81 @@ entrada DXIL, provoking vertex e clip depth do Dozen, estão descritas em
 [UWP-GAME-STARTUP.md](UWP-GAME-STARTUP.md). Os resultados desse caminho não
 encerram pendências do renderer D3D12 nativo. A validação atual é no PC;
 esta revisão ainda não foi executada no Xbox.
+
+## Redução de custo de CPU em 05/12/2026
+
+O fetch shader é lido em janelas que crescem de 64 até 4096 palavras,
+limitadas pelo mapeamento disponível. A leitura para ao encontrar o retorno;
+o parser continua verificando o código consumido, inclusive quando o conteúdo
+muda no mesmo endereço. Descritores escritos pela GPU conservam a sincronização.
+
+O cache residente reaproveita conjuntos de views e consultas de aliases físicos
+enquanto a geração de mapeamento permanece igual. Remapeamentos, descarte de
+buffers e alterações de cobertura invalidam os dados correspondentes. Watchers
+inalterados não voltam a resolver todos os aliases. Entradas pequenas e somente
+de leitura usam uploads transitórios, mantidos até a fence. Cópias de memória
+esparsa agrupam páginas com backing contíguo e preservam o preenchimento zero
+das lacunas. Nenhuma dessas decisões depende do título ou do shader.
+
+O script `scripts/Medir-GameplayD3D12.ps1` usa cópias das DLLs por execução,
+entrada sintética isolada e a opção `-NoProfile` para medir sem instrumentação.
+As amostras são apresentações por segundo; uma amostra próxima de 60 não
+comprova gameplay sustentada. No PC, a execução de 120 segundos
+`145055db5f804686aef583d8373f71b8` terminou sem crash e chegou à tela de resultado,
+com pico de 59,964 FPS na inicialização e aproximadamente 4–5 FPS no trecho
+final. Esse resultado ainda não satisfaz a meta de 59–60 FPS. O ensaio é
+offscreen, sem instalação de pacote, e não valida o Xbox.
+
+A execução posterior `c6394e2f42514dcd8eb1c54c609c00a7`, também de 120
+segundos sem profiling, terminou com código zero: pico de 60,313 FPS,
+média total de 9,239 FPS e média de 4,143 FPS nas amostras entre 90 e 120
+segundos. Não houve melhora da média total em relação à execução acima.
+Os tempos são referências locais; os ensaios compartilham o perfil de
+save/cache e não constituem uma comparação controlada entre versões.
+
+Os probes temporários de PC verificaram 205 cenários, incluindo crescimento da
+janela de fetch, escrita CPU, remapeamento, descarte e leitura GPU do cache.
+O probe OpenOrbis `COHERENT_LONG_FETCH` está em
+`documents/hardware/d3d12-guest`; sua compilação com o SDK e execução no PS4
+continuam pendentes. O caminho nativo continua SPIR-V → HLSL → DXIL por
+SPIRV-Cross e DXC, sem incluir GDK ou compilador Mesa.
+
+Buffers guest alinhados, de até 4096 bytes e somente de leitura podem usar
+snapshots em buffers internos reutilizáveis por estágio e binding. A seleção
+ocorre após adquirir a memória do comando. Buffers coerentes, escritas GPU
+pendentes, mapeamentos sem backing contíguo e aliases graváveis conservam o
+caminho residente. Os intervalos guest originais continuam nas verificações de
+ownership e de conflitos; as tabelas de endereços descrevem o snapshot efetivo.
+Cada submissão relê os dados CPU, inclusive quando o endereço não muda.
+
+Uma comparação de 90 segundos por versão usou cópias idênticas do perfil de
+save/cache, a mesma sequência de entrada e DLLs congeladas. Com profiling,
+`a6110b0fdf774b18b0fcd8f66f72e8a4` registrou média de 8,869 FPS e 5,418 ms
+por draw; `6141f2045ffe4d5dbd02fd55e8719db2`, com snapshots, registrou
+12,126 FPS e 3,834 ms por draw. Os totais incluem cenas diferentes conforme
+a execução avança; é uma execução de cada versão, não uma garantia de ganho
+por fase ou de 60 FPS sustentados. Os cinco casos adicionais do diagnóstico
+temporário verificam atualização CPU, alias físico, alias gravável no mesmo
+shader e fallback de tamanho, com execução GCN e readback GPU: 210 cenários
+passaram sem erros de validação D3D12.
+
+A leitura de backing compartilhado reutiliza o alias já mapeado quando todos
+os subintervalos de 4 KiB solicitados são legíveis. A operação conserva o lock
+de memória e mantém o mapeamento temporário para páginas sem acesso. No probe
+isolado de PC, 64 cópias de 8 MiB passaram de 0,297 s para 0,027 s. Também
+foram conferidos escrita pelo alias, leitura desalinhada, proteção parcial
+`NOACCESS` preservada e zero em página ainda não comprometida. Esse número
+mede a cópia de memória, não o desempenho do jogo.
+
+Com ambos os ajustes, `e018f61beaf747cc9e3f19f788feb740` executou o PKG
+por 120 segundos sem profiling, com outra cópia do mesmo perfil inicial:
+código zero, sem timeout, média total de 12,888 FPS e pico de 60,071 FPS.
+Entre 90 e 120 segundos, a média foi 7,350 FPS, com amostras entre 5,972
+e 7,998 FPS. A captura desse trecho mostra a tela de resultado com score 3;
+esses valores não comprovam gameplay sustentada a 60 FPS. O build Release do
+núcleo e os 210 cenários passaram novamente. Nenhum pacote foi instalado.
+`READONLY_BUFFER_MUTATIONS` e `READONLY_BUFFER_WRITABLE_ALIAS`, no homebrew
+OpenOrbis, documentam os resultados esperados de atualização CPU e coerência
+no mesmo dispatch; compilação com o SDK e execução em hardware permanecem
+pendentes.
 

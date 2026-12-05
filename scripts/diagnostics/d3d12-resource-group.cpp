@@ -1,3 +1,4 @@
+#include "video_core/texture_cache/tile.h"
 #include "common/path_util.h"
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_d3d12/format_views.h"
@@ -1522,6 +1523,8 @@ int main() {
             item.first_view == DXGI_FORMAT_BC3_UNORM_SRGB)
           guest[0] = guest[1] = 128;
       }
+      if (item.block_bytes)
+        guest.resize(std::get<2>(VideoCore::ImageSizeLinearAligned(1, 1, item.block_bytes * 8, 1)), 0);
       const auto original = guest;
       const auto flags = item.block_bytes
                              ? D3D12_RESOURCE_FLAG_NONE
@@ -1554,6 +1557,14 @@ int main() {
       info.guest_address = reinterpret_cast<VAddr>(guest.data());
       info.guest_size = static_cast<uint32_t>(guest.size());
       info.mips_layout[0] = {info.guest_size, 4, 4, 0};
+      if (item.block_bytes) {
+        info.array_mode = AmdGpu::ArrayMode::ArrayLinearAligned;
+        VideoCore::ComputeImageSize(info.pitch, 4, 1, 1, 1, info.num_bits, 1, true, false, false,
+                                   info.tile_mode, info.array_mode, &info.guest_size,
+                                   &info.micro_tiled_mips, info.mips_layout.data());
+        if (info.guest_size != guest.size())
+          throw std::runtime_error("BC diagnostic layout size mismatch");
+      }
       auto &first =
           cache.GetImage(info, D3D12::TypelessFormat(item.first_view), flags);
       Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;

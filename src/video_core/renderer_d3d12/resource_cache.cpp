@@ -34,6 +34,12 @@ UniqueRanges(std::vector<ResourceCache::Buffer::WriteTarget> ranges) {
     }
     return result;
 }
+const std::vector<ResourceCache::Buffer::WriteTarget>&
+UniqueSources(const ResourceCache::Buffer& buffer) {
+    if (buffer.unique_sources.empty() && !buffer.sources.empty())
+        buffer.unique_sources = UniqueRanges(buffer.sources);
+    return buffer.unique_sources;
+}
 } // namespace
 bool ResourceCache::BufferOverlaps(const Buffer& buffer, VAddr address, u64 size) const {
     if (buffer.host || !address || !size)
@@ -45,6 +51,7 @@ bool ResourceCache::BufferOverlaps(const Buffer& buffer, VAddr address, u64 size
     return !buffer.physical && Aliases(address, size, buffer.address, buffer.size);
 }
 void ResourceCache::ConfigureResidency(bool enabled, std::function<void(VAddr, u64)> callback) {
+    cached_views.clear();
     persistent = enabled;
     synchronize = std::move(callback);
 }
@@ -53,7 +60,7 @@ std::vector<ResourceCache::Watch> ResourceCache::Watches() const {
     if (persistent)
         for (const auto& [key, buffer] : buffers)
             if (!buffer->host && buffer->resident)
-                for (const auto& source : UniqueRanges(buffer->sources)) {
+                for (const auto& source : UniqueSources(*buffer)) {
                     u64 cursor = source.offset;
                     const auto end = source.offset + source.size;
                     for (const auto& [offset, size] : buffer->dirty) {
@@ -129,6 +136,70 @@ ResourceCache::PresentationWrite ResourceCache::FindPresentationWrite(VAddr addr
     }
     return result;
 }
+ResourceCache::View ResourceCache::PrepareCopyDestination(const Range& range, Buffer* source) {
+    if (!persistent || !resolve_backing || HasPendingWrites(range.address, range.size))
+        return {};
+    // Keep the proved source alive if obtaining the destination needs cache space.
+    if (source)
+        source->batch = batch;
+    auto view = GetViews({&range, 1}).front();
+    if (!view.buffer || view.buffer == source || view.buffer->size != range.size || view.offset ||
+        view.segments.size() != 1 || view.segments.front().offset ||
+        view.segments.front().size != range.size || view.buffer->written)
+        return {};
+    InvalidateRawAlternates(range, *view.buffer);
+    return view;
+}
+void ResourceCache::InvalidateRawAlternates(const Range& range, const Buffer& preserve) {
+    for (auto& [key, buffer] : buffers) {
+        if (buffer.get() == &preserve || buffer->written || !buffer->resident ||
+            !BufferOverlaps(*buffer, range.address, range.size))
+            continue;
+        // Other raw views must reload through the normal ownership resolver.
+        buffer->resident = false;
+        buffer->snapshot.clear();
+        buffer->dirty.clear();
+    }
+}
+void ResourceCache::RecordCopyRange(const PresentationWrite& source,
+                                    const PresentationWrite& destination, u64 size,
+                                    ID3D12GraphicsCommandList* commands, ID3D12Resource* scratch) {
+    auto* input = source.buffer->native.Get();
+    const auto output = destination.buffer->native.Get();
+    if (input == output && !scratch)
+        throw std::runtime_error("D3D12 buffer self-copy requires a separate scratch resource");
+    auto offset = source.offset;
+    Barrier(*source.buffer, commands, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (scratch) {
+        commands->CopyBufferRegion(scratch, 0, input, offset, size);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        commands->ResourceBarrier(1, &barrier);
+        input = scratch;
+        offset = 0;
+    }
+    Barrier(*destination.buffer, commands, D3D12_RESOURCE_STATE_COPY_DEST);
+    commands->CopyBufferRegion(output, destination.offset, input, offset, size);
+}
+void ResourceCache::RecordFullCopy(const PresentationWrite& source, const View& destination,
+                                   ID3D12GraphicsCommandList* commands) {
+    auto& buffer = *destination.buffer;
+    RecordCopyRange(source, {&buffer, destination.offset, false}, destination.size, commands);
+    MarkFullOverwrite(destination);
+}
+void ResourceCache::MarkFullOverwrite(const View& destination) {
+    auto& buffer = *destination.buffer;
+    MarkWritten(destination);
+    buffer.snapshot.clear();
+    buffer.dirty.clear();
+    buffer.resident = true;
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        buffer.epoch = epoch;
+    }
+}
 bool ResourceCache::RequestDownloads(std::span<const Range> ranges, bool all) {
     bool requested{};
     for (auto& [key, buffer] : buffers)
@@ -141,12 +212,16 @@ bool ResourceCache::RequestDownloads(std::span<const Range> ranges, bool all) {
         }
     return requested;
 }
-void ResourceCache::InvalidateCpu(std::span<const Range> ranges, bool all) {
+bool ResourceCache::InvalidateCpu(std::span<const Range> ranges, bool all) {
     if (!persistent)
-        return;
+        return false;
+    bool changed{};
     for (auto& [key, buffer] : buffers) {
         if (buffer->host || !buffer->resident)
             continue;
+        u64 previous_dirty_bytes{};
+        for (const auto& [offset, size] : buffer->dirty)
+            previous_dirty_bytes += size;
         for (const auto& source : buffer->sources) {
             if (all) {
                 buffer->dirty.emplace_back(source.offset, source.size);
@@ -192,8 +267,13 @@ void ResourceCache::InvalidateCpu(std::span<const Range> ranges, bool all) {
             else
                 merged.emplace_back(offset, size);
         }
+        u64 dirty_bytes{};
+        for (const auto& [offset, size] : merged)
+            dirty_bytes += size;
+        changed |= dirty_bytes != previous_dirty_bytes;
         buffer->dirty = std::move(merged);
     }
+    return changed;
 }
 bool ResourceCache::CopyResident(VAddr address, u64 size, Buffer& destination, u64 offset,
                                  ID3D12GraphicsCommandList* commands) {
@@ -230,6 +310,11 @@ bool ResourceCache::CopyResident(VAddr address, u64 size, Buffer& destination, u
     return false;
 }
 void ResourceCache::InvalidateMappings() {
+    cached_views.clear();
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        alias_results.clear();
+    }
     for (auto& [key, buffer] : buffers) {
         if (buffer->host)
             continue;
@@ -237,6 +322,7 @@ void ResourceCache::InvalidateMappings() {
             throw std::runtime_error("Mapping invalidation requires GPU buffer writeback first");
         buffer->resident = false;
         buffer->sources.clear();
+        buffer->unique_sources.clear();
         buffer->targets.clear();
         buffer->snapshot.clear();
         buffer->dirty.clear();
@@ -274,14 +360,29 @@ void ResourceCache::Initialize(D3D12DeviceContext& device, Read reader, Write wr
     write = std::move(writer);
     resolve = std::move(resolver);
     overlaps = std::move(overlap);
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        alias_results.clear();
+    }
     allocator.Initialize(device.Device(), 256ULL * 1024 * 1024);
 }
 u64 ResourceCache::MemoryBytes() const {
-    u64 bytes = native_bytes;
+    u64 bytes = native_bytes + cached_views.size() * sizeof(decltype(cached_views)::value_type);
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        bytes += alias_results.size() *
+                 (sizeof(decltype(alias_results)::value_type) + 4 * sizeof(void*));
+    }
+    for (const auto& [ranges, views] : cached_views) {
+        bytes += ranges.capacity() * sizeof(ranges[0]) + views.capacity() * sizeof(View);
+        for (const auto& view : views)
+            bytes += view.segments.capacity() * sizeof(Buffer::WriteTarget);
+    }
     for (const auto& [key, buffer] : buffers)
         bytes += buffer->snapshot.capacity() + buffer->host_data.capacity() +
                  buffer->dirty.capacity() * sizeof(buffer->dirty[0]) +
-                 (buffer->sources.capacity() + buffer->targets.capacity()) *
+                 (buffer->sources.capacity() + buffer->unique_sources.capacity() +
+                  buffer->targets.capacity()) *
                      sizeof(Buffer::WriteTarget) +
                  buffer->backing_layout.capacity() * sizeof(buffer->backing_layout[0]);
     return bytes;
@@ -303,6 +404,7 @@ void ResourceCache::TrimMemory(u64 target, bool writeback) {
                 break;
         }
         native_bytes -= oldest->second->allocation_bytes;
+        cached_views.clear();
         buffers.erase(oldest);
     }
 }
@@ -313,8 +415,10 @@ void ResourceCache::BeginBatch() {
     for (auto& [key, buffer] : buffers) {
         if (!buffer->written)
             buffer->targets.clear();
-        if (!persistent)
+        if (!persistent) {
             buffer->sources.clear();
+            buffer->unique_sources.clear();
+        }
     }
 }
 ResourceCache::Identity ResourceCache::Canonicalize(VAddr address, u64 size) const {
@@ -332,12 +436,39 @@ bool ResourceCache::Aliases(VAddr first, u64 first_size, VAddr second, u64 secon
         throw std::runtime_error("Guest alias range overflow");
     if (first < second + second_size && second < first + first_size)
         return true;
-    if (overlaps)
-        return overlaps(first, first_size, second, second_size);
-    const auto a = Canonicalize(first, first_size);
-    const auto b = Canonicalize(second, second_size);
-    return a.physical == b.physical && a.address < b.address + second_size &&
-           b.address < a.address + first_size;
+    if (first > second) {
+        std::swap(first, second);
+        std::swap(first_size, second_size);
+    }
+    const auto key = std::tuple{first, first_size, second, second_size};
+    u64 generation;
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        generation = mapping_generation;
+        if (alias_generation != generation) {
+            alias_results.clear();
+            alias_generation = generation;
+        }
+        if (const auto found = alias_results.find(key); found != alias_results.end())
+            return found->second;
+    }
+    const bool result = [&] {
+        if (overlaps)
+            return overlaps(first, first_size, second, second_size);
+        const auto a = Canonicalize(first, first_size);
+        const auto b = Canonicalize(second, second_size);
+        return a.physical == b.physical && a.address < b.address + second_size &&
+               b.address < a.address + first_size;
+    }();
+    {
+        std::scoped_lock lock{invalidation_mutex};
+        if (mapping_generation == generation) {
+            if (alias_results.size() >= 2048)
+                alias_results.clear();
+            alias_results.emplace(key, result);
+        }
+    }
+    return result;
 }
 bool ResourceCache::HasRepeatedBacking(VAddr address, u64 size) const {
     if (!resolve_backing || !address || !size)
@@ -378,16 +509,50 @@ ResourceCache::Buffer& ResourceCache::GetHostBuffer(VAddr identity, std::span<co
     return buffer;
 }
 std::vector<ResourceCache::View> ResourceCache::GetViews(std::span<const Range> ranges) {
-    if (resolve_backing)
-        return GetBackingViews(ranges);
+    if (resolve_backing) {
+        const bool cacheable = persistent && !ranges.empty() && ranges.size() <= 128;
+        const auto generation = MappingGeneration();
+        if (view_generation != generation) {
+            cached_views.clear();
+            view_generation = generation;
+        }
+        std::vector<std::pair<VAddr, u64>> key;
+        if (cacheable) {
+            key.reserve(ranges.size());
+            for (const auto& range : ranges)
+                key.emplace_back(range.address, range.size);
+            const auto found = cached_views.find(key);
+            if (found != cached_views.end() &&
+                std::ranges::all_of(found->second, [&](const auto& view) {
+                    return !view.buffer || (view.buffer->resident && !Changed(*view.buffer, true));
+                })) {
+                for (const auto& view : found->second) {
+                    if (!view.buffer)
+                        continue;
+                    view.buffer->used = ++age;
+                    view.buffer->batch = batch;
+                }
+                return found->second;
+            }
+        }
+        auto views = GetBackingViews(ranges);
+        if (cacheable && std::ranges::all_of(views, [](const auto& view) {
+                return !view.buffer || view.buffer->resident;
+            })) {
+            if (cached_views.size() >= 64)
+                cached_views.clear();
+            cached_views.insert_or_assign(std::move(key), views);
+        }
+        return views;
+    }
     const auto buffer_limit = allocator.Stats().budget_bytes;
     std::vector<Identity> identities;
     std::array<std::vector<Range>, 2> groups;
     for (const auto& range : ranges) {
         if (range.size > buffer_limit || range.address > UINT64_MAX - range.size - 3)
-            throw std::runtime_error(fmt::format(
-                "Invalid D3D12 guest buffer view: address={:#x} size={} limit={}", range.address,
-                range.size, buffer_limit));
+            throw std::runtime_error(
+                fmt::format("Invalid D3D12 guest buffer view: address={:#x} size={} limit={}",
+                            range.address, range.size, buffer_limit));
         const auto identity = Canonicalize(range.address, range.size);
         identities.push_back(identity);
         if (!range.address || !range.size)
@@ -439,9 +604,9 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
     for (u32 i = 0; i < ranges.size(); ++i) {
         const auto& range = ranges[i];
         if (range.size > buffer_limit || range.address > UINT64_MAX - range.size)
-            throw std::runtime_error(fmt::format(
-                "Invalid D3D12 guest buffer view: address={:#x} size={} limit={}", range.address,
-                range.size, buffer_limit));
+            throw std::runtime_error(
+                fmt::format("Invalid D3D12 guest buffer view: address={:#x} size={} limit={}",
+                            range.address, range.size, buffer_limit));
         if (!range.address || !range.size)
             continue;
         u64 offset{};
@@ -550,7 +715,7 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
                 if (buffer.resident) {
                     u64 cursor = source.offset;
                     const auto end = source.offset + source.size;
-                    for (const auto& previous : UniqueRanges(buffer.sources)) {
+                    for (const auto& previous : UniqueSources(buffer)) {
                         if (previous.offset >= end)
                             break;
                         if (cursor < previous.offset)
@@ -565,8 +730,10 @@ std::vector<ResourceCache::View> ResourceCache::GetBackingViews(std::span<const 
                 if (!std::ranges::any_of(buffer.sources, [&](const auto& previous) {
                         return previous.address == source.address &&
                                previous.offset == source.offset && previous.size == source.size;
-                    }))
+                    })) {
                     buffer.sources.push_back(source);
+                    buffer.unique_sources.clear();
+                }
                 view.segments.push_back(source);
             }
             const u64 first = view.segments.front().offset;
@@ -596,6 +763,7 @@ ResourceCache::Buffer& ResourceCache::GetBuffer(VAddr address, u64 size, bool ph
             address < buffer->address + buffer->size && buffer->address < address + size)
             throw std::runtime_error("Overlapping D3D12 buffer views require a shared allocation");
     EnsureSpace(0, true);
+    cached_views.clear();
     auto result = std::make_unique<Buffer>();
     result->address = address;
     result->physical = physical;
@@ -659,6 +827,7 @@ void ResourceCache::EnsureSpace(u64 required, bool inserting) {
         if (oldest == buffers.end() || oldest->second->written)
             throw std::runtime_error("D3D12 guest resource budget exhausted by pending writes");
         native_bytes -= oldest->second->allocation_bytes;
+        cached_views.clear();
         buffers.erase(oldest);
     }
 }
@@ -710,7 +879,7 @@ void ResourceCache::Upload(Buffer& buffer, ID3D12GraphicsCommandList* commands) 
     if (buffer.host)
         data = buffer.host_data;
     else if (!buffer.sources.empty()) {
-        for (const auto& source : UniqueRanges(buffer.sources)) {
+        for (const auto& source : UniqueSources(buffer)) {
             if (!incremental) {
                 read(source.address, std::span{data}.subspan(source.offset, source.size));
                 upload_statistics.cpu_bytes += source.size;
